@@ -1,0 +1,16 @@
+[package]
+name = "sculta-character"
+version = "0.1.0"
+edition.workspace = true
+rust-version = "1.99"
+license.workspace = true
+description = "Procedural skinned characters, motion and agent previews for Sculta"
+
+[dependencies]
+sculta-core = { path = "../sculta-core", features = ["fast-uv"] }
+sculta-lang = { path = "../sculta-lang", features = ["fast-uv"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true

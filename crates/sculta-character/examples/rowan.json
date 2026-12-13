@@ -1,0 +1,27 @@
+{
+  "name": "Rowan",
+  "height": 1.82,
+  "head_scale": 0.9,
+  "build": 1.12,
+  "eye_scale": 0.95,
+  "hair": "bun",
+  "ears": "human",
+  "coat": "#514080",
+  "accent": "#4ebfa6",
+  "skin": "#8d503d",
+  "hair_color": "#211d36",
+  "iris": "#eca542",
+  "trousers": "#363157",
+  "leather": "#352236",
+  "goggles": false,
+  "backpack": false,
+  "scarf": true,
+  "detail": "high",
+  "extras": [
+    {
+      "bone": "Chest",
+      "code": "pin = box(0.056,0.013,0.056) | rot(0,45,0) | move(-0.083,-0.137,0.045)",
+      "color": "#fdb645"
+    }
+  ]
+}

@@ -4,6 +4,10 @@ Sculta is a ~1.7 MB native (~0.8 MB WASM) pure-Rust headless 3D polyhedral model
 
 ---
 
+## Rigged characters
+
+Use the optional [character generator](crates/sculta-character/README.md) for stylized humanoids. Build with `cargo build --locked --release -p sculta-character`. Call `character_defaults` and `character_build` over the separate `sculta-character --mcp --root DIR` server, or run `sculta-character build recipe.json --out hero.glb --viewer hero.html`. Keep the recipe. Re-export through this tool to preserve skins and animations. For ordinary static meshes, see [fast UV packing](docs/fast-uv.md).
+
 ## 1. Connect via MCP (`sculta-mcp`) — Recommended
 
 `sculta-mcp` is a stateful stdio JSON-RPC 2.0 server with **4 tools** totaling **~1,000 `o200k` tokens** (including the compact `Sculta-Pipe` syntax spec and advertised topic ops), with full Native ↔ WASM parity, automatic zero-token-when-clean lint on `eval`, and optional `--log <path>` / `SCULTA_MCP_LOG` JSONL session journaling.

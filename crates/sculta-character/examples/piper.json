@@ -1,0 +1,12 @@
+{
+  "name": "Piper",
+  "height": 1.65,
+  "hair": "braids",
+  "ears": "elf",
+  "coat": "#19777b",
+  "accent": "#f26432",
+  "goggles": true,
+  "scarf": true,
+  "backpack": true,
+  "clips": ["idle", "walk", "run", "wave"]
+}

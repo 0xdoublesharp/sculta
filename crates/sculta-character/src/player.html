@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sculta character</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:radial-gradient(ellipse at 50% 35%,#fafff8,#dce9e5 76%,#cfdfda);color:#183334;font:14px system-ui;display:grid;height:100dvh;grid-template-rows:auto 1fr auto}
+header,footer,nav,section{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+header{justify-content:space-between;padding:22px 4% 0}
+h1{font-size:clamp(24px,4vw,40px);letter-spacing:-.04em;line-height:1.1;margin:0 0 5px;overflow-wrap:anywhere}
+small,#time{font:12px ui-monospace,monospace;color:#476363}
+button,a{padding:9px 14px;border:1px solid #244c4c27;border-radius:20px;font:600 13px system-ui;color:inherit;background:#ffffff82;text-decoration:none;cursor:pointer;text-transform:capitalize}
+button:hover,a:hover{background:white}
+button[aria-pressed=true],#play,a:last-child{background:#174844;color:white}
+button:disabled{cursor:default;opacity:.5}
+main{position:relative;min-height:0;overflow:hidden}
+canvas{position:absolute;width:100%;height:100%;touch-action:none;cursor:grab}
+canvas:active{cursor:grabbing}
+#overlay{pointer-events:none}
+#shadow{position:absolute;left:50%;transform:translate(-50%,-50%);background:radial-gradient(ellipse,#294b4852,transparent 69%);pointer-events:none}
+footer{margin:0 auto 18px;justify-content:center;width:min(94%,680px);flex-direction:column;gap:13px}
+nav,section{justify-content:center}
+section{width:100%}input{flex:1;min-width:0;accent-color:#13645d}
+#play{width:74px}
+#notice{text-align:center;position:relative;top:35%;padding:20px}
+@media(max-width:540px){header{justify-content:center;text-align:center;gap:13px;padding-top:14px}nav{gap:5px}button,a{font-size:12px;padding:8px 10px}footer{margin-bottom:12px}small,#time{font-size:11px}}
+</style>
+<header><div><h1 id="name">Sculta</h1><small id="stats"></small></div>
+<nav><a id="recipe">Recipe</a><a id="texture">Texture</a><a id="model">Download GLB ↓</a></nav></header>
+<main><div id="shadow"></div><canvas id="scene" aria-label="Character. Drag to orbit and scroll to zoom."></canvas><canvas id="overlay"></canvas><div id="notice" hidden></div></main>
+<footer><nav id="clips"></nav>
+<section><button id="play">Pause</button><input id="scrub" type="range" min="0" max="1000" value="0" aria-label="Clip time"><small id="time"></small></section>
+<nav><button id="bones" aria-pressed="false">Skeleton</button><button id="front">Front</button><button id="reset">Reset view</button></nav>
+</footer>
+<script>
+'use strict';
+// This player reads only the tightly packed buffers produced by sculta-character.
+const $ = id => document.getElementById(id);
+const bytes = Uint8Array.from(atob('__MODEL__'), c => c.charCodeAt(0));
+const lengthJSON = new DataView(bytes.buffer).getUint32(12,true);
+const doc = JSON.parse(new TextDecoder().decode(bytes.subarray(20,20+lengthJSON)));
+function view(id) {
+  const v = doc.bufferViews[id], start = 28 + lengthJSON + v.byteOffset;
+  return bytes.subarray(start,start+v.byteLength);
+}
+function data(id) {
+  const a = doc.accessors[id], v = view(a.bufferView);
+  const T = {5121:Uint8Array,5125:Uint32Array,5126:Float32Array}[a.componentType];
+  return new T(v.buffer,v.byteOffset,v.byteLength/T.BYTES_PER_ELEMENT);
+}
+const recipe = doc.asset.extras.recipe, skin = doc.skins[0], h = recipe.height;
+const joints = skin.joints.map(i=>doc.nodes[i]);
+const tris = doc.meshes.reduce((n,m)=>n+doc.accessors[m.primitives[0].indices].count/3,0);
+document.title = $('name').textContent = recipe.name;
+$('stats').textContent = h+' m  ·  '+joints.length+' joints  ·  '+tris.toLocaleString()+' triangles';
+const png = new Blob([view(doc.images[0].bufferView)],{type:'image/png'});
+for(const [id,blob,ext] of [['model',new Blob([bytes],{type:'model/gltf-binary'}),'glb'],
+  ['recipe',new Blob([JSON.stringify(recipe,null,2)],{type:'application/json'}),'json'],['texture',png,'png']]) {
+  $(id).href=URL.createObjectURL(blob);
+  $(id).download=recipe.name.replace(/[^a-zA-Z0-9_-]/g,'_')+'.'+ext;
+}
+const canvas=$('scene'),overlay=$('overlay'),pen=overlay.getContext('2d');
+async function start(){
+  const gl=canvas.getContext('webgl2',{antialias:true,alpha:true});
+  if(!gl)throw Error('This viewer needs WebGL 2. You can still download the model above.');
+  const program=gl.createProgram();
+  function shader(type,src){
+    const sh=gl.createShader(type);
+    gl.shaderSource(sh,'#version 300 es\nprecision highp float;\n'+src);
+    gl.compileShader(sh);
+    if(!gl.getShaderParameter(sh,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(sh));
+    gl.attachShader(program,sh);
+  }
+  shader(gl.VERTEX_SHADER,`
+    layout(location=0) in vec3 position;
+    layout(location=1) in vec3 normal;
+    layout(location=2) in vec2 uv;
+    layout(location=3) in vec4 ids;
+    layout(location=4) in vec4 weight;
+    layout(location=5) in vec4 color;
+    layout(location=6) in vec3 blink;
+    layout(location=7) in vec3 smile;
+    uniform vec4 rotation[22];
+    uniform vec3 offset[22];
+    uniform vec2 face;
+    uniform mat3 camera;
+    uniform vec4 lens;
+    out vec3 N, shade;
+    out vec2 st;
+    vec3 rotate(vec4 q,vec3 v){return v+2.*cross(q.xyz,cross(q.xyz,v)+q.w*v);}
+    void main(){
+      vec3 p=position+face.x*blink+face.y*smile;
+      vec3 world=vec3(0.),norm=vec3(0.);
+      for(int i=0;i<2;i++){
+        int j=int(ids[i]);
+        world+=(rotate(rotation[j],p)+offset[j])*weight[i];
+        norm+=rotate(rotation[j],normal)*weight[i];
+      }
+      vec3 eye=camera*(world-vec3(0.,lens.w,0.));
+      gl_Position=vec4(eye*lens.xyz,1.);
+      N=camera*norm;st=uv;shade=color.rgb;
+    }`);
+  shader(gl.FRAGMENT_SHADER,`
+    in vec3 N,shade; in vec2 st;
+    uniform sampler2D paint;
+    uniform vec4 base;
+    out vec4 pixel;
+    void main(){
+      vec3 n=normalize(N);
+      vec3 c=base.a>0.?base.rgb:texture(paint,st).rgb;
+      float light=.49+.70*max(0.,dot(n,normalize(vec3(-.55,.82,.63))));
+      float edge=pow(max(0.,1.-abs(n.z)),3.)*.24;
+      float spec=pow(max(0.,dot(n,normalize(vec3(-.34,.56,1.)))),32.)*.07;
+      vec3 rgb=c*shade*light+spec+edge*vec3(.62,.88,1.);
+      pixel=vec4(pow(max(rgb,vec3(0.)),vec3(1./2.2)),1.);
+    }`);
+  gl.linkProgram(program);
+  if(!gl.getProgramParameter(program,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(program));
+  gl.useProgram(program);gl.enable(gl.DEPTH_TEST);
+  const uni=name=>gl.getUniformLocation(program,name);
+  const loc=Object.fromEntries(['rotation','offset','face','camera','lens','base'].map(s=>[s,uni(s)]));
+  gl.bindTexture(gl.TEXTURE_2D,gl.createTexture());
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+  const img=new Image();img.src=$('texture').href;await img.decode();
+  gl.texImage2D(gl.TEXTURE_2D,0,gl.SRGB8_ALPHA8,gl.RGBA,gl.UNSIGNED_BYTE,img);
+  const meshes=doc.meshes.map(mesh=>{
+    const p=mesh.primitives[0],a=p.attributes,vao=gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    [a.POSITION,a.NORMAL,a.TEXCOORD_0,a.JOINTS_0,a.WEIGHTS_0,a.COLOR_0,
+     p.targets?.[0].POSITION,p.targets?.[1].POSITION].forEach((id,i)=>{
+      if(id==null)return;
+      const acc=doc.accessors[id];
+      gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());
+      gl.bufferData(gl.ARRAY_BUFFER,data(id),gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(i);
+      gl.vertexAttribPointer(i,Number(acc.type.at(-1)),acc.componentType,!!acc.normalized,0,0);
+    });
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,gl.createBuffer());
+    const index=data(p.indices);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,index,gl.STATIC_DRAW);
+    const base=doc.materials[p.material].pbrMetallicRoughness.baseColorFactor||[0,0,0,0];
+    return {vao,base,count:index.length};
+  });
+  const parent=joints.map((_,i)=>joints.findIndex(j=>j.children?.includes(i)));
+  const inv=data(skin.inverseBindMatrices);
+  const clips=(doc.animations||[]).map(a=>{
+    const times=data(a.samplers[0].input);
+    const tracks=a.channels.map(c=>({target:c.target,values:data(a.samplers[c.sampler].output)}));
+    return {name:a.name,duration:times.at(-1),frames:times.length-1,tracks};
+  });
+  const rot=(q,[x,y,z])=>{
+    const [a,b,c,d]=q,u=2*(b*z-c*y),v=2*(c*x-a*z),w=2*(a*y-b*x);
+    return [x+d*u+b*w-c*v,y+d*v+c*u-a*w,z+d*w+a*v-b*u];
+  };
+  const mul=([a,b,c,d],[x,y,z,w])=>[d*x+a*w+b*z-c*y,d*y+b*w+c*x-a*z,d*z+c*w+a*y-b*x,d*w-a*x-b*y-c*z];
+  const add=(a,b)=>a.map((x,i)=>x+b[i]);
+  let clip=null,t=0,playing=false,rig=false,yaw=.32,pitch=.085,zoom=1,last=0,dirty=true;
+  const rotations=new Float32Array(4*joints.length),offsets=new Float32Array(3*joints.length);
+  function draw(){
+    const W=canvas.width,H=canvas.height,aspect=W/H;
+    const k=1.7/h*Math.min(1,aspect*1.32)*zoom,center=h*.545;
+    const a=Math.cos(yaw),b=Math.sin(yaw),c=Math.cos(pitch),d=Math.sin(pitch);
+    const camera=[a,-b*d,b*c,0,c,d,-b,-a*d,a*c];
+    const q=joints.map(()=>[0,0,0,1]),pos=joints.map(j=>j.translation);
+    let face=[0,0];
+    if(clip){
+      const f=t*clip.frames,i=Math.min(Math.floor(f),clip.frames-1),r=f-i;
+      for(const {target,values} of clip.tracks){
+        const n=values.length/(clip.frames+1);
+        const val=Array.from({length:n},(_,j)=>values[i*n+j]*(1-r)+values[(i+1)*n+j]*r);
+        if(target.path==='weights')face=val;
+        else if(target.path==='translation')pos[target.node]=val;
+        else {const length=Math.hypot(...val);q[target.node]=val.map(x=>x/length);}
+      }
+    }
+    for(let j=0;j<joints.length;j++){
+      const p=parent[j];
+      if(p>=0){pos[j]=add(pos[p],rot(q[p],pos[j]));q[j]=mul(q[p],q[j]);}
+      rotations.set(q[j],4*j);
+      offsets.set(add(pos[j],rot(q[j],inv.subarray(16*j+12,16*j+15))),3*j);
+    }
+    gl.viewport(0,0,W,H);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+    gl.uniform4fv(loc.rotation,rotations);gl.uniform3fv(loc.offset,offsets);
+    gl.uniform2fv(loc.face,face);gl.uniformMatrix3fv(loc.camera,false,camera);
+    gl.uniform4f(loc.lens,k/aspect,k,-.5/h,center);
+    for(const m of meshes){
+      gl.uniform4fv(loc.base,m.base);gl.bindVertexArray(m.vao);
+      gl.drawElements(gl.TRIANGLES,m.count,gl.UNSIGNED_INT,0);
+    }
+    const screen=([x,y,z])=>[W/2+(a*x-b*z)*k*H/2,H/2-((y-center)*c-(b*x+a*z)*d)*k*H/2];
+    Object.assign($('shadow').style,{top:(50+50*center*c*k)+'%',width:(24*k*h/aspect)+'%',height:(6*k*h)+'%'});
+    pen.clearRect(0,0,W,H);
+    if(rig){
+      pen.lineWidth=Math.max(2,H/320);pen.strokeStyle='#154140';pen.fillStyle='#fcffad';
+      const pts=pos.map(screen);
+      for(let j=2;j<pts.length;j++){
+        pen.beginPath();pen.moveTo(...pts[parent[j]]);pen.lineTo(...pts[j]);pen.stroke();
+        pen.strokeStyle='#fcffad';pen.lineWidth*=.53;pen.stroke();pen.lineWidth/=.53;pen.strokeStyle='#154140';
+      }
+      for(const pt of pts.slice(1)){pen.beginPath();pen.arc(...pt,pen.lineWidth*1.55,0,Math.PI*2);pen.fill();pen.stroke();}
+    }
+    $('time').textContent=clip?(t*clip.duration).toFixed(2)+' / '+clip.duration.toFixed(2)+' s':'Bind pose';
+    $('scrub').value=Math.round(t*1000);
+  }
+  function controls(){
+    $('play').textContent=playing?'Pause':'Play';
+    $('play').disabled=$('scrub').disabled=!clip;
+    dirty=true;
+  }
+  for(const option of [null,...clips]){
+    const btn=document.createElement('button');btn.textContent=option?.name||'Bind';
+    btn.onclick=()=>{
+      clip=option;t=0;playing=!!clip;controls();
+      for(const item of $('clips').children)item.setAttribute('aria-pressed',String(item===btn));
+    };
+    $('clips').append(btn);
+  }
+  $('clips').children[clips.length?1:0].click();
+  if(matchMedia('(prefers-reduced-motion: reduce)').matches){playing=false;controls();}
+  $('play').onclick=()=>{playing=!playing;controls();};
+  $('scrub').oninput=e=>{t=e.target.valueAsNumber/1000;playing=false;controls();};
+  $('bones').onclick=()=>{$('bones').setAttribute('aria-pressed',String(rig=!rig));dirty=true;};
+  $('front').onclick=()=>{yaw=pitch=0;zoom=1;dirty=true;};
+  $('reset').onclick=()=>{yaw=.32;pitch=.085;zoom=1;dirty=true;};
+  canvas.onpointerdown=e=>canvas.setPointerCapture(e.pointerId);
+  canvas.onpointermove=e=>{
+    if(!canvas.hasPointerCapture(e.pointerId))return;
+    yaw-=e.movementX*.01;pitch=Math.max(-1.4,Math.min(1.4,pitch+e.movementY*.01));dirty=true;
+  };
+  canvas.onwheel=e=>{e.preventDefault();zoom=Math.max(.45,Math.min(3,zoom*Math.exp(-e.deltaY*.001)));dirty=true;};
+  new ResizeObserver(()=>{
+    const ratio=Math.min(2,devicePixelRatio);
+    canvas.width=overlay.width=Math.max(1,Math.round(canvas.clientWidth*ratio));
+    canvas.height=overlay.height=Math.max(1,Math.round(canvas.clientHeight*ratio));dirty=true;
+  }).observe(canvas);
+  function frame(now){
+    if(playing)t=(t+Math.min(100,now-last)/1000/clip.duration)%1;
+    if(playing||dirty){draw();dirty=false;}
+    last=now;requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+}
+start().catch(error=>{$('notice').hidden=false;$('notice').textContent=error.message;});
+</script></html>

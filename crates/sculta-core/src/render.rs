@@ -1962,6 +1962,16 @@ impl BitWriter {
     }
 }
 
+/// Encode an owned, tightly packed RGB8 image (top row first) using the preview codec.
+pub fn encode_rgb_png(w: usize, h: usize, rgb: Vec<u8>) -> Result<Vec<u8>, String> {
+    if !(1..=4096).contains(&w) || !(1..=4096).contains(&h) || rgb.len() != w * h * 3 {
+        return Err("expected 1–4096 pixels per side and three bytes per pixel".into());
+    }
+    Ok(encode_png(&Framebuffer {
+        w, h, rgb, alpha: Vec::new(), zbuf: Vec::new(),
+    }))
+}
+
 /// Zero-dependency pure-Rust L1-streaming PNG encoder (2-row ring buffer = ~3 KB instead of 786 KB!).
 /// Combines PNG Sub-filter + RFC 1951 Fixed-Huffman LZ77/RLE + incremental Adler-32 in one L1-hot pass.
 fn encode_png(fb: &Framebuffer) -> Vec<u8> {
