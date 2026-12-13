@@ -21,7 +21,7 @@ use crate::units::Unit;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use thiserror::Error;
 
 /// What to do about overlapping shells. Only `mirror`, `array` and `radial` take `union=`.
@@ -122,17 +122,46 @@ pub struct SceneInstance {
     pub group: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+struct InstanceSet {
+    prototype: Arc<CachedPart>,
+    members: Arc<[SceneInstance]>,
+}
+
 /// World bounds allow the contact sweep to skip most pairs without copying instance geometry.
 struct ContactMesh<'a> {
     name: &'a str,
-    source: &'a PolyMesh,
+    source: &'a Arc<PolyMesh>,
     transform: Option<Trs>,
     bounds: Aabb,
     transformed: std::cell::OnceCell<PolyMesh>,
 }
 
+// A weak reference keeps the allocation identity unique without retaining
+// removed geometry. Names and revision numbers can both be reused after undo.
+#[derive(Debug)]
+struct CachedContact {
+    sources: [Weak<PolyMesh>; 2],
+    transforms: [Option<Trs>; 2],
+    grazing_ratio: f64,
+    tolerance: Option<f64>,
+    result: (crate::spatial::ContactKind, f64),
+}
+
+impl CachedContact {
+    fn matches(&self, a: &ContactMesh<'_>, b: &ContactMesh<'_>, opts: crate::LintOptions) -> bool {
+        self.grazing_ratio == opts.grazing_ratio
+            && self.tolerance == opts.contact_tolerance
+            && self.sources[0].as_ptr() == Arc::as_ptr(a.source)
+            && self.sources[1].as_ptr() == Arc::as_ptr(b.source)
+            && self.transforms == [a.transform, b.transform]
+    }
+}
+
 impl ContactMesh<'_> {
     fn mesh(&self) -> &PolyMesh {
+        #[cfg(test)]
+        tests::CONTACT_READS.with(|reads| reads.set(reads.get() + 1));
         match self.transform {
             Some(trs) => self
                 .transformed
@@ -149,7 +178,7 @@ struct SceneSnapshot {
     part_groups: BTreeMap<String, String>,
     group_pivots: BTreeMap<String, Pivot>,
     group_frames: Arc<crate::import::GroupFrames>,
-    instances: BTreeMap<String, Arc<[SceneInstance]>>,
+    instances: BTreeMap<String, InstanceSet>,
     scalars: BTreeMap<String, f64>,
     consumed_operands: BTreeSet<String>,
     part_order: Vec<String>,
@@ -198,7 +227,8 @@ pub struct Scene {
     part_groups: BTreeMap<String, String>,
     group_pivots: BTreeMap<String, Pivot>,
     group_frames: Arc<crate::import::GroupFrames>,
-    instances: BTreeMap<String, Arc<[SceneInstance]>>,
+    instances: BTreeMap<String, InstanceSet>,
+    contact_cache: Arc<Mutex<Vec<CachedContact>>>,
     scalars: BTreeMap<String, f64>,
     consumed_operands: BTreeSet<String>,
     /// Live part names in assignment order, newest last.
@@ -251,6 +281,7 @@ impl Scene {
             group_pivots: BTreeMap::new(),
             group_frames: Arc::default(),
             instances: BTreeMap::new(),
+            contact_cache: Arc::default(),
             scalars: BTreeMap::new(),
             consumed_operands: BTreeSet::new(),
             part_order: Vec::new(),
@@ -909,9 +940,9 @@ impl Scene {
         let prototypes: Vec<_> = self
             .instances
             .values()
-            .filter_map(|list| {
-                let mesh = &list.first()?.mesh;
-                Some((list, crate::export_opts::prepare_instance(mesh, &self.export_settings)))
+            .map(|set| {
+                let mesh = crate::export_opts::prepare_instance(&set.prototype.mesh, &self.export_settings);
+                (&set.members, mesh)
             })
             .collect();
         let mut nodes = Vec::with_capacity(self.parts.len() + self.total_instance_count());
@@ -986,7 +1017,7 @@ impl Scene {
         let instances = self
             .instances
             .values()
-            .flat_map(|list| list.iter())
+            .flat_map(|set| set.members.iter())
             .map(|inst| SceneExportNode {
                 name: &inst.name,
                 group: inst.group.as_deref(),
@@ -1474,14 +1505,14 @@ impl Scene {
     /// The instance set that already exports a node called `name`: a one-member set is
     /// named `set`, a larger one `set_0`, `set_1`, ...
     fn instance_set_with_node<'a>(&'a self, name: &'a str) -> Option<&'a str> {
-        if self.instances.get(name).is_some_and(|members| members.len() == 1) {
+        if self.instances.get(name).is_some_and(|set| set.members.len() == 1) {
             return Some(name);
         }
         let (set, index) = name.rsplit_once('_')?;
         let index: usize = index.parse().ok()?;
-        let (set, members) = self.instances.get_key_value(set)?;
+        let (set, instances) = self.instances.get_key_value(set)?;
         // Parsing the suffix narrows the search, but peg_00 is distinct from peg_0.
-        (members.get(index)?.name == name).then_some(set.as_str())
+        (instances.members.get(index)?.name == name).then_some(set.as_str())
     }
 
     pub fn set_part(&mut self, name: impl Into<String>, mesh: PolyMesh) -> Result<MeshInvariants, SceneError> {
@@ -1728,9 +1759,9 @@ impl Scene {
             }
             found = true;
         }
-        if let Some(list) = self.instances.get_mut(name) {
+        if let Some(set) = self.instances.get_mut(name) {
             let grp_opt = if clean.is_empty() { None } else { Some(clean) };
-            for inst in Arc::make_mut(list) {
+            for inst in Arc::make_mut(&mut set.members) {
                 inst.group = grp_opt.clone();
             }
             found = true;
@@ -1778,9 +1809,11 @@ impl Scene {
             proto.flip_winding();
             inv = MeshInvariants::compute(&proto);
         }
-        if self.strict_manifold {
-            let _ = Self::validate_strict_solid(&name, "instance prototype", &proto, &inv, false)?;
-        }
+        let (overlap, self_ix) = if self.strict_manifold {
+            Self::validate_strict_solid(&name, "instance prototype", &proto, &inv, false)?
+        } else {
+            (None, None)
+        };
         let clean_group = group.and_then(|g| {
             let s = Self::group_path(&g);
             if s.is_empty() {
@@ -1820,14 +1853,18 @@ impl Scene {
                 )));
             }
         }
-        self.instances.insert(name, entries.into());
+        let prototype = CachedPart::new(arc_proto, inv, (false, false), overlap, self_ix);
+        self.instances.insert(name, InstanceSet {
+            prototype: Arc::new(prototype),
+            members: entries.into(),
+        });
         self.revision += 1;
         Ok(count)
     }
 
     /// Total number of lightweight scene instances currently registered across all instance sets.
     pub fn total_instance_count(&self) -> usize {
-        self.instances.values().map(|list| list.len()).sum()
+        self.instances.values().map(|set| set.members.len()).sum()
     }
 
     // --- High-level modeling commands ---
@@ -2227,8 +2264,8 @@ impl Scene {
                 Some(acc) => acc.append_mesh(&p.mesh),
             }
         }
-        for inst_list in self.instances.values() {
-            for inst in inst_list.iter() {
+        for set in self.instances.values() {
+            for inst in set.members.iter() {
                 let transformed = inst.trs.transform_mesh(&inst.mesh);
                 match &mut out {
                     None => out = Some(transformed),
@@ -2415,7 +2452,8 @@ impl Scene {
             let summary: Vec<String> = self
                 .instances
                 .iter()
-                .map(|(k, v)| {
+                .map(|(k, set)| {
+                    let v = &set.members;
                     if let Some(g) = v.first().and_then(|e| e.group.as_deref()) {
                         format!("{k} x{} [{g}]", v.len())
                     } else {
@@ -2559,7 +2597,9 @@ impl Scene {
                 message: "no parts or instances to check".into(),
             });
         }
-        for &(name, entry) in &active_parts {
+        let parts = active_parts.iter().map(|&(name, part)| (name, part, false));
+        let prototypes = self.instances.iter().map(|(name, set)| (name, &set.prototype, true));
+        for (name, entry, instance) in parts.chain(prototypes) {
             lint_part(
                 name,
                 &entry.inv,
@@ -2569,71 +2609,32 @@ impl Scene {
                 opts,
                 &mut findings,
             );
-            if entry.inv.is_valid_solid() {
-                if entry.overlap_check() == OverlapCheck::Overlap {
-                    findings.push(LintFinding {
-                        severity: LintSeverity::Warn,
-                        code: "OVERLAPPING_SHELLS".into(),
-                        part: name.clone(),
-                        message: format!(
-                            "overlapping multi-shell mesh ({} components overlap; boolean-union or split)",
-                            entry.inv.components
-                        ),
-                    });
-                } else if entry.self_ix_check() == OverlapCheck::Overlap {
-                    findings.push(LintFinding {
-                        severity: LintSeverity::Warn,
-                        code: "SELF_INTERSECTION".into(),
-                        part: name.clone(),
-                        message:
-                            "self-intersecting surface (faces of one shell pass through each other)"
-                                .into(),
-                    });
-                }
+            if !entry.inv.is_valid_solid() {
+                continue;
             }
-        }
-        for (inst_name, list) in &self.instances {
-            if let Some(first) = list.first() {
-                let inv = MeshInvariants::compute(&first.mesh);
-                let cavities = || crate::boolean::count_sealed_cavities(&first.mesh);
-                lint_part(
-                    inst_name,
-                    &inv,
-                    first.mesh.placement_count,
-                    cavities,
-                    total_objs,
-                    opts,
-                    &mut findings,
-                );
-                if inv.is_valid_solid() {
-                    let overlap = if inv.components > 1 {
-                        crate::boolean::check_overlapping_components(&first.mesh)
+            if entry.overlap_check() == OverlapCheck::Overlap {
+                let count = entry.inv.components;
+                findings.push(LintFinding {
+                    severity: LintSeverity::Warn,
+                    code: "OVERLAPPING_SHELLS".into(),
+                    part: name.clone(),
+                    message: if instance {
+                        format!("instance prototype has overlapping shells ({count} components)")
                     } else {
-                        OverlapCheck::Clear
-                    };
-                    if overlap == OverlapCheck::Overlap {
-                        findings.push(LintFinding {
-                            severity: LintSeverity::Warn,
-                            code: "OVERLAPPING_SHELLS".into(),
-                            part: inst_name.clone(),
-                            message: format!(
-                                "instance prototype has overlapping shells ({} components)",
-                                inv.components
-                            ),
-                        });
-                    } else if crate::boolean::check_self_intersections(
-                        &first.mesh,
-                        crate::boolean::SELF_INTERSECTION_BUDGET,
-                    ) == OverlapCheck::Overlap
-                    {
-                        findings.push(LintFinding {
-                            severity: LintSeverity::Warn,
-                            code: "SELF_INTERSECTION".into(),
-                            part: inst_name.clone(),
-                            message: "self-intersecting instance prototype".into(),
-                        });
-                    }
-                }
+                        format!("overlapping multi-shell mesh ({count} components overlap; boolean-union or split)")
+                    },
+                });
+            } else if entry.self_ix_check() == OverlapCheck::Overlap {
+                findings.push(LintFinding {
+                    severity: LintSeverity::Warn,
+                    code: "SELF_INTERSECTION".into(),
+                    part: name.clone(),
+                    message: if instance {
+                        "self-intersecting instance prototype".into()
+                    } else {
+                        "self-intersecting surface (faces of one shell pass through each other)".into()
+                    },
+                });
             }
         }
 
@@ -2650,12 +2651,12 @@ impl Scene {
                 transformed: Default::default(),
             });
         }
-        for instances in self.instances.values() {
-            let Some(first) = instances.first() else {
-                continue;
+        for set in self.instances.values() {
+            let local = Aabb {
+                min: Vec3::from_array(set.prototype.inv.bbox_min),
+                max: Vec3::from_array(set.prototype.inv.bbox_max),
             };
-            let local = first.mesh.aabb();
-            for inst in instances.iter() {
+            for inst in set.members.iter() {
                 entries.push(ContactMesh {
                     name: &inst.name,
                     source: &inst.mesh,
@@ -2735,16 +2736,40 @@ impl Scene {
                 .then_with(|| entries[j1].name.cmp(entries[j2].name))
         });
 
+        // Keep one bounded row per sorted candidate. A changed order can
+        // cause a miss, never a stale result. Concurrent readers can bypass
+        // the cache instead of waiting on an expensive geometry check.
+        let mut cache = self.contact_cache.try_lock().ok();
+        if let Some(rows) = &mut cache {
+            rows.truncate(candidate_pairs.len());
+        }
         let mut contacts = Vec::new();
-        for (ia, ib) in candidate_pairs {
+        for (i, (ia, ib)) in candidate_pairs.into_iter().enumerate() {
             let a = &entries[ia];
             let b = &entries[ib];
-            let (kind, dist) = classify_contact(
-                a.mesh(),
-                b.mesh(),
-                opts.grazing_ratio,
-                opts.contact_tolerance,
-            );
+            let hit = cache.as_ref()
+                .and_then(|rows| rows.get(i))
+                .filter(|c| c.matches(a, b, opts));
+            let (kind, dist) = if let Some(c) = hit {
+                c.result
+            } else {
+                let result = classify_contact(a.mesh(), b.mesh(), opts.grazing_ratio, opts.contact_tolerance);
+                if let Some(rows) = &mut cache {
+                    let row = CachedContact {
+                        sources: [Arc::downgrade(a.source), Arc::downgrade(b.source)],
+                        transforms: [a.transform, b.transform],
+                        grazing_ratio: opts.grazing_ratio,
+                        tolerance: opts.contact_tolerance,
+                        result,
+                    };
+                    if let Some(slot) = rows.get_mut(i) {
+                        *slot = row;
+                    } else {
+                        rows.push(row);
+                    }
+                }
+                result
+            };
             if kind != ContactKind::Disjoint || opts.report_disjoint {
                 contacts.push(PartContact {
                     a: a.name.into(),
@@ -2798,6 +2823,43 @@ impl Scene {
 mod tests {
     use super::*;
 
+    thread_local! {
+        pub(super) static CONTACT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn lint_reuses_only_matching_contacts_across_edits_and_undo() {
+        use crate::spatial::ContactKind;
+        let mut s = Scene::new();
+        s.add_box("base", 10.0, 10.0, 2.0, Vec3::ZERO).unwrap();
+        let offsets = [(-2.0, 2.0), (2.0, 1.5)].map(|(x, z)| {
+            Trs::from_translation(Vec3::new(x, 0.0, z))
+        });
+        s.add_instances("pins", primitives::make_box(2.0, 2.0, 2.0, 0), offsets.to_vec(), None)
+            .unwrap();
+        let opts = crate::LintOptions::default();
+        let first = s.lint(opts);
+        assert_eq!(first.contacts[0].kind, ContactKind::FlushContact);
+        assert_eq!(first.contacts[1].kind, ContactKind::Intersecting);
+        CONTACT_READS.with(|n| n.set(0));
+        assert_eq!(s.lint(opts).full_text(), first.full_text());
+        s.add_box("other", 1.0, 1.0, 1.0, Vec3::new(50.0, 0.0, 0.0)).unwrap();
+        assert_eq!(s.lint(opts).full_text(), first.full_text());
+        assert_eq!(CONTACT_READS.with(|n| n.get()), 0);
+
+        s.push_undo();
+        s.transform("base", Vec3::new(0.0, 0.0, -0.001), Vec3::ZERO, Vec3::splat(1.0)).unwrap();
+        assert_eq!(s.lint(opts).contacts[0].kind, ContactKind::NearGap);
+        let precise = crate::LintOptions { contact_tolerance: Some(0.0001), report_disjoint: true, ..opts };
+        assert_eq!(s.lint(precise).contacts[0].kind, ContactKind::Disjoint);
+        s.undo().unwrap();
+        assert_eq!(s.lint(opts).full_text(), first.full_text());
+        s.mark_consumed_operand("base");
+        assert!(s.lint(opts).contacts.is_empty());
+        s.unmark_consumed_operand("base");
+        assert_eq!(s.lint(opts).full_text(), first.full_text());
+    }
+
     #[test]
     fn transactions_share_unchanged_placements_and_history() {
         let mut s = Scene::new();
@@ -2811,24 +2873,24 @@ mod tests {
         s.checkpoint("saved");
         s.push_undo();
         let tx = s.begin_transaction();
-        let members = s.instances["pins"].as_ptr();
-        assert_eq!(members, tx.pre_snapshot.instances["pins"].as_ptr());
-        assert_eq!(members, tx.history.snapshots["saved"].instances["pins"].as_ptr());
-        assert_eq!(members, tx.history.undo_stack[0].instances["pins"].as_ptr());
+        let members = s.instances["pins"].members.as_ptr();
+        assert_eq!(members, tx.pre_snapshot.instances["pins"].members.as_ptr());
+        assert_eq!(members, tx.history.snapshots["saved"].instances["pins"].members.as_ptr());
+        assert_eq!(members, tx.history.undo_stack[0].instances["pins"].members.as_ptr());
         assert_eq!(
             s.history.undo_stack[0].part_order.as_ptr(),
             tx.history.undo_stack[0].part_order.as_ptr()
         );
         s.set_part_group("pins", "changed").unwrap();
-        assert_eq!(s.instances["pins"][0].group.as_deref(), Some("changed"));
-        assert_eq!(tx.pre_snapshot.instances["pins"][0].group.as_deref(), Some("original"));
+        assert_eq!(s.instances["pins"].members[0].group.as_deref(), Some("changed"));
+        assert_eq!(tx.pre_snapshot.instances["pins"].members[0].group.as_deref(), Some("original"));
         s.abort_transaction(tx);
-        assert_eq!(s.instances["pins"].as_ptr(), members);
+        assert_eq!(s.instances["pins"].members.as_ptr(), members);
         s.set_part_group("pins", "new").unwrap();
         s.rollback("saved").unwrap();
-        assert_eq!(s.instances["pins"][0].group.as_deref(), Some("original"));
+        assert_eq!(s.instances["pins"].members[0].group.as_deref(), Some("original"));
         s.undo().unwrap();
-        assert_eq!(s.instances["pins"][0].group.as_deref(), Some("new"));
+        assert_eq!(s.instances["pins"].members[0].group.as_deref(), Some("new"));
     }
 
     #[test]
