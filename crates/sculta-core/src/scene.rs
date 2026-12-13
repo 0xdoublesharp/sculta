@@ -1,4 +1,4 @@
-//! Transactional multi-part modeling scene with O(1) copy-on-write snapshots,
+//! Transactional multi-part modeling scene with shared meshes and copy-on-write placements,
 //! automatic topological invariant checks, and a compact (~100-token) LLM observation channel.
 
 use crate::import::GlbImportWarnings;
@@ -149,7 +149,7 @@ struct SceneSnapshot {
     part_groups: BTreeMap<String, String>,
     group_pivots: BTreeMap<String, Pivot>,
     group_frames: Arc<crate::import::GroupFrames>,
-    instances: BTreeMap<String, Vec<SceneInstance>>,
+    instances: BTreeMap<String, Arc<[SceneInstance]>>,
     scalars: BTreeMap<String, f64>,
     consumed_operands: BTreeSet<String>,
     part_order: Vec<String>,
@@ -162,8 +162,10 @@ struct SceneSnapshot {
 
 #[derive(Debug, Clone, Default)]
 struct SceneHistory {
-    snapshots: BTreeMap<String, SceneSnapshot>,
-    undo_stack: Vec<SceneSnapshot>,
+    // Transactions must be able to undo changes to history itself. Share each
+    // immutable frame rather than cloning all its maps on every eval.
+    snapshots: BTreeMap<String, Arc<SceneSnapshot>>,
+    undo_stack: Vec<Arc<SceneSnapshot>>,
 }
 
 /// Full transactional savepoint for `eval_script`, isolated from `undo_stack` and `snapshots`
@@ -196,7 +198,7 @@ pub struct Scene {
     part_groups: BTreeMap<String, String>,
     group_pivots: BTreeMap<String, Pivot>,
     group_frames: Arc<crate::import::GroupFrames>,
-    instances: BTreeMap<String, Vec<SceneInstance>>,
+    instances: BTreeMap<String, Arc<[SceneInstance]>>,
     scalars: BTreeMap<String, f64>,
     consumed_operands: BTreeSet<String>,
     /// Live part names in assignment order, newest last.
@@ -984,7 +986,7 @@ impl Scene {
         let instances = self
             .instances
             .values()
-            .flatten()
+            .flat_map(|list| list.iter())
             .map(|inst| SceneExportNode {
                 name: &inst.name,
                 group: inst.group.as_deref(),
@@ -1237,7 +1239,7 @@ impl Scene {
         // the last state restored by undo, or the starting state for a plain eval.
         let remaining = self.history.undo_stack.len();
         let popped = tx.history.undo_stack.len().saturating_sub(remaining);
-        let baseline = tx.history.undo_stack.get(remaining).unwrap_or(&tx.pre_snapshot);
+        let baseline = tx.history.undo_stack.get(remaining).map_or(&tx.pre_snapshot, Arc::as_ref);
         let settings_changed = self.unit != baseline.unit || self.export_settings != baseline.export_settings;
         let edits = self.revision - tx.pre_revision > popped as u64
             || settings_changed
@@ -1252,7 +1254,7 @@ impl Scene {
             // A scripted rollback may already have pushed one or more frames.
             // Commit the whole eval as one edit, even when history was at capacity.
             self.history.undo_stack = tx.history.undo_stack;
-            self.history.undo_stack.push(tx.pre_snapshot);
+            self.history.undo_stack.push(Arc::new(tx.pre_snapshot));
             if self.history.undo_stack.len() > 64 {
                 self.history.undo_stack.remove(0);
             }
@@ -1269,7 +1271,7 @@ impl Scene {
 
     pub fn push_undo(&mut self) {
         let snap = self.capture_snapshot();
-        self.history.undo_stack.push(snap);
+        self.history.undo_stack.push(Arc::new(snap));
         if self.history.undo_stack.len() > 64 {
             self.history.undo_stack.remove(0);
         }
@@ -1297,7 +1299,7 @@ impl Scene {
             + 1;
         let mut snap = self.capture_snapshot();
         snap.saved_seq = next_seq;
-        self.history.snapshots.insert(name.to_string(), snap);
+        self.history.snapshots.insert(name.to_string(), Arc::new(snap));
     }
 
     /// Tag of the most recently saved checkpoint, if any.
@@ -1330,7 +1332,7 @@ impl Scene {
             SceneError::UnknownCheckpoint(name.to_string(), avail)
         })?;
         self.push_undo();
-        self.restore_snapshot(snap);
+        self.restore_snapshot(Arc::unwrap_or_clone(snap));
         self.revision += 1;
         self.query_notes.clear();
         self.eval_warnings.clear();
@@ -1343,7 +1345,7 @@ impl Scene {
             .undo_stack
             .pop()
             .ok_or(SceneError::NothingToUndo)?;
-        self.restore_snapshot(snap);
+        self.restore_snapshot(Arc::unwrap_or_clone(snap));
         self.revision += 1;
         self.query_notes.clear();
         self.eval_warnings.clear();
@@ -1728,7 +1730,7 @@ impl Scene {
         }
         if let Some(list) = self.instances.get_mut(name) {
             let grp_opt = if clean.is_empty() { None } else { Some(clean) };
-            for inst in list.iter_mut() {
+            for inst in Arc::make_mut(list) {
                 inst.group = grp_opt.clone();
             }
             found = true;
@@ -1818,14 +1820,14 @@ impl Scene {
                 )));
             }
         }
-        self.instances.insert(name, entries);
+        self.instances.insert(name, entries.into());
         self.revision += 1;
         Ok(count)
     }
 
     /// Total number of lightweight scene instances currently registered across all instance sets.
     pub fn total_instance_count(&self) -> usize {
-        self.instances.values().map(Vec::len).sum()
+        self.instances.values().map(|list| list.len()).sum()
     }
 
     // --- High-level modeling commands ---
@@ -2226,7 +2228,7 @@ impl Scene {
             }
         }
         for inst_list in self.instances.values() {
-            for inst in inst_list {
+            for inst in inst_list.iter() {
                 let transformed = inst.trs.transform_mesh(&inst.mesh);
                 match &mut out {
                     None => out = Some(transformed),
@@ -2653,7 +2655,7 @@ impl Scene {
                 continue;
             };
             let local = first.mesh.aabb();
-            for inst in instances {
+            for inst in instances.iter() {
                 entries.push(ContactMesh {
                     name: &inst.name,
                     source: &inst.mesh,
@@ -2795,6 +2797,39 @@ impl Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transactions_share_unchanged_placements_and_history() {
+        let mut s = Scene::new();
+        s.add_instances(
+            "pins",
+            primitives::make_box(1.0, 1.0, 1.0, 0),
+            vec![Trs::IDENTITY, Trs::from_translation(Vec3::new(2.0, 0.0, 0.0))],
+            Some("original".into()),
+        ).unwrap();
+        s.add_box("base", 4.0, 2.0, 1.0, Vec3::ZERO).unwrap();
+        s.checkpoint("saved");
+        s.push_undo();
+        let tx = s.begin_transaction();
+        let members = s.instances["pins"].as_ptr();
+        assert_eq!(members, tx.pre_snapshot.instances["pins"].as_ptr());
+        assert_eq!(members, tx.history.snapshots["saved"].instances["pins"].as_ptr());
+        assert_eq!(members, tx.history.undo_stack[0].instances["pins"].as_ptr());
+        assert_eq!(
+            s.history.undo_stack[0].part_order.as_ptr(),
+            tx.history.undo_stack[0].part_order.as_ptr()
+        );
+        s.set_part_group("pins", "changed").unwrap();
+        assert_eq!(s.instances["pins"][0].group.as_deref(), Some("changed"));
+        assert_eq!(tx.pre_snapshot.instances["pins"][0].group.as_deref(), Some("original"));
+        s.abort_transaction(tx);
+        assert_eq!(s.instances["pins"].as_ptr(), members);
+        s.set_part_group("pins", "new").unwrap();
+        s.rollback("saved").unwrap();
+        assert_eq!(s.instances["pins"][0].group.as_deref(), Some("original"));
+        s.undo().unwrap();
+        assert_eq!(s.instances["pins"][0].group.as_deref(), Some("new"));
+    }
 
     #[test]
     fn lint_tells_a_sealed_void_from_an_inside_out_shell_outside_the_body() {
