@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+fast-uv = ["sculta-core/fast-uv"]
+
 [dependencies]
 sculta-core = { path = "../sculta-core" }
 

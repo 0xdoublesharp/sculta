@@ -9,6 +9,9 @@ license.workspace = true
 name = "sculta-mcp"
 path = "src/main.rs"
 
+[features]
+fast-uv = ["sculta-lang/fast-uv"]
+
 [dependencies]
 sculta-core = { path = "../sculta-core" }
 sculta-lang = { path = "../sculta-lang" }

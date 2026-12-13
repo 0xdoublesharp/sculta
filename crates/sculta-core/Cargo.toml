@@ -5,7 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+fast-uv = ["dep:bin-packing"]
+
 [dependencies]
+bin-packing = { version = "0.7", default-features = false, features = ["two-d"], optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"

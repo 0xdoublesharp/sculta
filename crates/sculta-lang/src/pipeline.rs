@@ -1030,7 +1030,7 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         "deform" => &[
             "mode", "axis", "path", "corners", "angle", "factor", "subdivs",
         ],
-        "unwrap" | "uv" => &["angle", "margin"],
+        "unwrap" | "uv" => &["angle", "margin", "fast"],
         "tangents" => &["mode", "origin", "at", "axis"],
         "decal_anchor" | "anchor" => &["name", "size", "at", "origin", "normal", "up", "mode"],
         "vcolor" | "bake_color" => &[
@@ -4148,7 +4148,16 @@ impl<'a> Parser<'a> {
                     .map(|v| v.as_num(&ctx))
                     .transpose()?
                     .unwrap_or(0.01) as f32;
-                let stats = sculta_core::uv::unwrap_lscm(&mut mesh, angle, margin)
+                let fast = kw.get("fast").map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(false);
+                let unwrap = if fast {
+                    #[cfg(feature = "fast-uv")]
+                    { sculta_core::uv::unwrap_lscm_fast }
+                    #[cfg(not(feature = "fast-uv"))]
+                    return Err(format!("{ctx}: fast=true requires building with --features fast-uv"));
+                } else {
+                    sculta_core::uv::unwrap_lscm
+                };
+                let stats = unwrap(&mut mesh, angle, margin)
                     .map_err(|e| format!("{ctx}: {e}"))?;
                 self.scene.push_note(format!(
                     "uv: charts={} util={:.1}% stretch={:.3} inv={}",

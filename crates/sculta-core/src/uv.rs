@@ -1,7 +1,7 @@
 //! Pure-Rust LSCM (Least Squares Conformal Maps) UV Unwrapping + Rotating-Calipers
 //! Orientation + MaxRects Best-Short-Side-Fit (BSSF) UV Atlas Packer.
 //!
-//! Zero external crates; populates `Face::uvs` directly for non-overlapping `[0, 1]^2`
+//! Populates `Face::uvs` directly for non-overlapping `[0, 1]^2`
 //! game-engine / baking-ready `TEXCOORD_0` export in glTF 2.0.
 
 use crate::math::Vec3;
@@ -1401,6 +1401,18 @@ fn partition_chart_by_cut(ch: &Chart, axis: usize, cut_val: f64) -> (Vec<usize>,
 /// multi-strategy MaxRects atlas packing guided by Sculta's 2-stage `int4` decision models.
 /// Writes non-overlapping `[0, 1]^2` UV coordinates directly onto `mesh.faces[fi].uvs`.
 pub fn unwrap_lscm(mesh: &mut PolyMesh, angle_deg: f64, margin: f32) -> Result<UvStats, String> {
+    unwrap_with_packer(mesh, angle_deg, margin, try_pack_maxrects)
+}
+
+/// A single bin-packing heuristic per scale for draft UVs. Can use less texture area.
+#[cfg(feature = "fast-uv")]
+pub fn unwrap_lscm_fast(mesh: &mut PolyMesh, angle_deg: f64, margin: f32) -> Result<UvStats, String> {
+    unwrap_with_packer(mesh, angle_deg, margin, crate::packing::fast_layout)
+}
+
+type Packer = fn(&[(f64, f64)], f64, f64, &UvPolicy) -> Option<Vec<(f64, f64, bool)>>;
+
+fn unwrap_with_packer(mesh: &mut PolyMesh, angle_deg: f64, margin: f32, pack: Packer) -> Result<UvStats, String> {
     if mesh.faces.is_empty() || mesh.verts.is_empty() {
         return Err("unwrap: empty mesh".into());
     }
@@ -1414,7 +1426,7 @@ pub fn unwrap_lscm(mesh: &mut PolyMesh, angle_deg: f64, margin: f32) -> Result<U
         prep.total_area,
         &prep.adj,
     );
-    unwrap_lscm_inner(mesh, &prep, angle_deg, margin, UV_POLICY_ARMS[arm], None)
+    unwrap_lscm_inner(mesh, &prep, angle_deg, margin, UV_POLICY_ARMS[arm], None, pack)
 }
 
 /// Unwrap `mesh` with an explicit `UvPolicy` (used by `unwrap_lscm` and offline policy evaluation).
@@ -1428,7 +1440,7 @@ pub fn unwrap_lscm_with_policy(
         return Err("unwrap: empty mesh".into());
     }
     let prep = UvMeshPrep::new(mesh);
-    unwrap_lscm_inner(mesh, &prep, angle_deg, margin, policy, None)
+    unwrap_lscm_inner(mesh, &prep, angle_deg, margin, policy, None, try_pack_maxrects)
 }
 
 /// Collect exact 28-cut ground-truth split groups across Pass 1 concave charts on `mesh`
@@ -1445,7 +1457,7 @@ pub fn collect_split_oracle_groups(
     let mut clone = mesh.clone();
     let prep = UvMeshPrep::new(&clone);
     let mut groups = Vec::new();
-    let _ = unwrap_lscm_inner(&mut clone, &prep, angle_deg, margin, policy, Some(&mut groups));
+    let _ = unwrap_lscm_inner(&mut clone, &prep, angle_deg, margin, policy, Some(&mut groups), try_pack_maxrects);
     groups
 }
 
@@ -1456,6 +1468,7 @@ fn unwrap_lscm_inner(
     margin: f32,
     policy: UvPolicy,
     mut oracle_out: Option<&mut Vec<SplitOracleGroup>>,
+    pack: Packer,
 ) -> Result<UvStats, String> {
     let chart_face_lists = segment_charts(mesh, prep, angle_deg, policy.seed_dot_min, policy.absorb_small);
     let face_nbrs = &prep.face_nbrs;
@@ -1716,11 +1729,11 @@ fn unwrap_lscm_inner(
         }
     }
 
-    // Multi-strategy MaxRects binary search
+    // Search the same interval and preserve the same margin for both backends.
     let mut lo = total_rect_area.sqrt().max(max_dim) * 0.96;
     let mut hi = (total_rect_area.sqrt() * 2.5).max(max_dim * 2.0) + 1e-4;
     let mut grow_steps = 0usize;
-    while try_pack_maxrects(&sizes, hi, hi * m_frac, &policy).is_none() {
+    while pack(&sizes, hi, hi * m_frac, &policy).is_none() {
         hi *= 1.5;
         grow_steps += 1;
         if !hi.is_finite() || grow_steps >= 64 {
@@ -1732,7 +1745,7 @@ fn unwrap_lscm_inner(
     }
     // Pack with `bin + pad` virtual space so outer edges don't waste an extra full margin,
     // while keeping strict >= margin separation between every pair of islands!
-    let mut mr_pack = try_pack_maxrects(&sizes, hi + hi * m_frac, hi * m_frac, &policy)
+    let mut mr_pack = pack(&sizes, hi + hi * m_frac, hi * m_frac, &policy)
         .or_else(|| {
             m_frac = 0.0;
             let safe_hi = (sizes.iter().map(|(w, h)| w.max(*h)).sum::<f64>()).max(1e-3) * 1.1;
@@ -1754,7 +1767,7 @@ fn unwrap_lscm_inner(
     for _ in 0..16 {
         let mid = 0.5 * (lo + hi);
         let pad = mid * m_frac;
-        if let Some(p) = try_pack_maxrects(&sizes, mid + pad, pad, &policy) {
+        if let Some(p) = pack(&sizes, mid + pad, pad, &policy) {
             // Verify all placed islands fit within [0, mid] after removing outer half-pad
             let ok = p.iter().enumerate().all(|(i, &(x, y, rot))| {
                 let (w, h) = if rot { (sizes[i].1, sizes[i].0) } else { sizes[i] };

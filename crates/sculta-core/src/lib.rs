@@ -27,6 +27,8 @@ pub mod invariants;
 pub mod math;
 pub mod mesh;
 pub mod ops;
+#[cfg(feature = "fast-uv")]
+pub mod packing;
 pub mod primitives;
 pub mod remesh;
 pub mod render;
