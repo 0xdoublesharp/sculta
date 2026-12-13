@@ -1,4 +1,5 @@
 use super::{
+    anatomy::Ink,
     rig::{Quat, COUNT},
     v, Detail, V,
 };
@@ -23,7 +24,7 @@ pub struct Vertex {
     pub n: V,
     pub uv: [f32; 2],
     pub bind: Bind,
-    pub color: u32,
+    pub color: Ink,
     pub blink: V,
     pub smile: V,
 }
@@ -82,7 +83,7 @@ impl Group {
         }
         Ok(())
     }
-    pub fn point(&mut self, p: V, bind: Bind, color: u32, uv: [f32; 2]) {
+    pub fn point(&mut self, p: V, bind: Bind, color: Ink, uv: [f32; 2]) {
         self.vertices.push(Vertex {
             p,
             bind,
@@ -95,12 +96,18 @@ impl Group {
     }
     // Each section is a centre and two radius vectors. The section frame's normal
     // points toward the next section. Duplicate the meridian for continuous UVs.
-    fn surface(&mut self, rows: &[Row], color: u32, n: usize) {
+    fn surface(&mut self, rows: &[Row], color: Ink, n: usize) {
+        // Every ring and both caps use the same angular samples.
+        let circle: Vec<_> = (0..n)
+            .map(|j| (TAU * j as f64 / n as f64).sin_cos())
+            .collect();
+        self.vertices.reserve((rows.len() + 2) * (n + 1));
+        self.tris.reserve(2 * rows.len() * n);
         let start = self.vertices.len();
         for (k, &(p, x, y, b)) in rows.iter().enumerate() {
             let first = self.vertices.len();
             for i in 0..=n {
-                let (s, c) = (TAU * (i % n) as f64 / n as f64).sin_cos();
+                let (s, c) = circle[i % n];
                 let j = self.vertices.len();
                 self.point(
                     p + x * c + y * s,
@@ -133,8 +140,7 @@ impl Group {
             let (p, x, y, b) = rows[k];
             let idx = self.vertices.len();
             self.point(p, b, color, [0.5, 0.5]);
-            for j in 0..n {
-                let (s, c) = (TAU * j as f64 / n as f64).sin_cos();
+            for (j, &(s, c)) in circle.iter().enumerate() {
                 self.point(
                     p + x * c + y * s,
                     b,
@@ -157,14 +163,14 @@ impl Group {
         }
     }
     /// Elliptical sections, ordered from feet to crown.
-    pub fn profile(&mut self, color: u32, rows: &[(V, f64, f64)], weight: impl Fn(f64) -> Bind) {
+    pub fn profile(&mut self, color: Ink, rows: &[(V, f64, f64)], weight: impl Fn(f64) -> Bind) {
         let rows: Vec<_> = rows
             .iter()
             .map(|&(p, x, y)| (p, V::X * x, V::Y * y, weight(p.z)))
             .collect();
         self.surface(&rows, color, self.n * 2);
     }
-    pub fn ball(&mut self, bone: usize, col: u32, p: V, rx: f64, ry: f64, rz: f64) {
+    pub fn ball(&mut self, bone: usize, col: Ink, p: V, rx: f64, ry: f64, rz: f64) {
         let n = if rx.max(ry).max(rz) > 0.125 {
             self.n * 2
         } else if rx.max(ry).max(rz) < 0.019 {
@@ -187,7 +193,7 @@ impl Group {
         self.surface(&rows, col, n);
     }
     /// Parallel transport keeps tapered hair strands and sewn trim from twisting.
-    pub fn tube(&mut self, bone: usize, col: u32, pts: &[(V, f64)]) {
+    pub fn tube(&mut self, bone: usize, col: Ink, pts: &[(V, f64)]) {
         let mut last = V::ZERO;
         let rows: Vec<_> = pts
             .iter()
@@ -205,10 +211,10 @@ impl Group {
             .collect();
         self.surface(&rows, col, (self.n * 2 / 3).max(6))
     }
-    pub fn bar(&mut self, b: usize, col: u32, from: V, to: V, r: f64) {
+    pub fn bar(&mut self, b: usize, col: Ink, from: V, to: V, r: f64) {
         self.tube(b, col, &[(from, r), (to, r)])
     }
-    pub fn ring(&mut self, b: usize, col: u32, p: V, rx: f64, ry: f64, rz: f64) {
+    pub fn ring(&mut self, b: usize, col: Ink, p: V, rx: f64, ry: f64, rz: f64) {
         self.profile(
             col,
             &[
@@ -220,7 +226,7 @@ impl Group {
             |_| b.into(),
         )
     }
-    pub fn disc(&mut self, b: usize, col: u32, p: V, r: f64, depth: f64) {
+    pub fn disc(&mut self, b: usize, col: Ink, p: V, r: f64, depth: f64) {
         let rows: Vec<_> = [(-1., 0.86), (-0.65, 1.), (0.65, 1.), (1., 0.86)]
             .iter()
             .map(|&(t, m)| {
@@ -234,7 +240,7 @@ impl Group {
             .collect();
         self.surface(&rows, col, self.n * 2);
     }
-    pub fn line(&mut self, b: usize, col: u32, a: V, c: V, d: V, thickness: f64) {
+    pub fn line(&mut self, b: usize, col: Ink, a: V, c: V, d: V, thickness: f64) {
         let path: Vec<_> = (0..=8)
             .map(|i| {
                 let t = i as f64 / 8.;

@@ -1,5 +1,5 @@
-//! Stateless requests shared by CLI and MCP. Each recipe is an editable source asset.
-use super::{atlas, Character, Clip, Recipe, NAMES};
+//! Shared one-shot, incremental and batch operations for CLI and MCP.
+use super::{atlas, Clip, Recipe, Session, NAMES};
 use sculta_core::fs_roots::{canonical_path, check_inside_roots};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -23,6 +23,7 @@ pub struct Request {
     pub size: usize,
     pub view: String,
     pub image: bool,
+    pub draft: bool,
 }
 impl Default for Request {
     fn default() -> Self {
@@ -37,6 +38,7 @@ impl Default for Request {
             size: 640,
             view: "threequarter".into(),
             image: false,
+            draft: false,
         }
     }
 }
@@ -82,20 +84,21 @@ pub fn schema() -> Value {
      "preview":{"type":"string","description":"Posed .png output path"},
      "viewer":{"type":"string","description":"Offline .html player output path"},
      "atlas":{"type":"string","description":"Paintable .png base color texture output path"},
+     "draft":{"type":"boolean","description":"Fast PNG with skinned normals and no crease outlines. Does not change exports."},
      "image":{"type":"boolean","description":"Return inline PNG to inspect"},
      "size":{"type":"integer","minimum":128,"maximum":2048},
      "view":{"enum":VIEWS},"pose":{"enum":[null,"idle","walk","run","wave"]},
      "phase":{"type":"number","minimum":0,"maximum":1,"description":"Preview time as fraction of clip"}
     }})
 }
-pub fn execute(req: Request, roots: &[PathBuf]) -> Result<(Value, Option<Vec<u8>>), String> {
+fn validate(req: &Request, roots: &[PathBuf], paths: &mut BTreeSet<PathBuf>) -> Result<(), String> {
     if !(128..=2048).contains(&req.size)
         || !(0.0..=1.0).contains(&req.phase)
         || !VIEWS.contains(&req.view.as_str())
     {
         return Err("invalid preview options, see character schema".into());
     }
-    let mut paths = BTreeSet::new();
+
     for (file, ext) in [
         (&req.glb, "glb"),
         (&req.preview, "png"),
@@ -108,19 +111,41 @@ pub fn execute(req: Request, roots: &[PathBuf]) -> Result<(Value, Option<Vec<u8>
             if p.extension().and_then(|s| s.to_str()) != Some(ext) || p.is_dir() {
                 return Err(format!("expected a .{ext} output file, got {path}"));
             }
-            if !paths.insert(canonical_path(p)?) {
+            let canonical = canonical_path(p)?;
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            let canonical = PathBuf::from(canonical.to_string_lossy().to_lowercase());
+            if !paths.insert(canonical) {
                 return Err(format!("duplicate output path {path}"));
             }
         }
     }
-    let textured = req.glb.is_some() || req.viewer.is_some() || req.atlas.is_some();
-    let model = Character::build(req.recipe, textured)?;
+    Ok(())
+}
+
+type Response = Result<(Value, Option<Vec<u8>>), String>;
+
+pub fn execute(req: Request, roots: &[PathBuf]) -> Response {
+    validate(&req, roots, &mut BTreeSet::new())?;
+    let mut session = Session::new(req.recipe.clone())?;
+    outputs(&mut session, &req, roots)
+}
+
+fn outputs(session: &mut Session, req: &Request, roots: &[PathBuf]) -> Response {
     let png = if req.image || req.preview.is_some() {
-        Some(model.preview(req.pose, req.phase, req.size, &req.view)?)
+        let render = if req.draft {
+            Session::draft
+        } else {
+            Session::preview
+        };
+        Some(render(session, req.pose, req.phase, req.size, &req.view)?)
     } else {
         None
     };
-    let bytes = (req.glb.is_some() || req.viewer.is_some()).then(|| model.glb());
+    let bytes = if req.glb.is_some() || req.viewer.is_some() {
+        Some(session.glb()?)
+    } else {
+        None
+    };
     let mut files = Vec::new();
     let mut save = |path: &str, data: &[u8]| -> Result<(), String> {
         let p = Path::new(path);
@@ -132,19 +157,20 @@ pub fn execute(req: Request, roots: &[PathBuf]) -> Result<(Value, Option<Vec<u8>
         files.push(json!({"path":path,"bytes":data.len()}));
         Ok(())
     };
-    if let (Some(file), Some(glb)) = (req.glb, &bytes) {
-        save(&file, glb)?;
+    if let (Some(file), Some(glb)) = (&req.glb, bytes) {
+        save(file, glb)?;
     }
-    if let (Some(file), Some(img)) = (req.preview, &png) {
-        save(&file, img)?;
+    if let (Some(file), Some(img)) = (&req.preview, &png) {
+        save(file, img)?;
     }
-    if let Some(file) = req.atlas {
-        save(&file, model.atlas_png())?;
-    }
-    if let (Some(file), Some(glb)) = (req.viewer, &bytes) {
+    if let (Some(file), Some(glb)) = (&req.viewer, bytes) {
         let player = include_str!("player.html").replace("__MODEL__", &base64_encode(glb));
-        save(&file, player.as_bytes())?;
+        save(file, player.as_bytes())?;
     }
+    if let Some(file) = &req.atlas {
+        save(file, session.atlas_png()?)?;
+    }
+    let model = &session.model;
     let used = model.chart_sizes().map(|(w, h)| w * h).sum::<usize>();
     let summary = json!({"ok":true,"name":model.recipe.name,"joints":NAMES.len(),"vertices":model.vertices(),"triangles":model.triangles(),
  "meshes":model.groups.iter().map(|g|&g.name).collect::<Vec<_>>(),"clips":model.recipe.clips,"morphs":["Blink","Smile"],
@@ -153,20 +179,115 @@ pub fn execute(req: Request, roots: &[PathBuf]) -> Result<(Value, Option<Vec<u8>
     Ok((summary, if req.image { png } else { None }))
 }
 
-fn call(params: &Value, roots: &[PathBuf]) -> Result<(Value, Option<Vec<u8>>), String> {
+pub fn edit_schema() -> Value {
+    let mut schema = schema();
+    schema["properties"]["action"] =
+        json!({"enum":["create","update","inspect","close"],"default":"update"});
+    schema
+}
+
+#[derive(Default)]
+pub struct Editor(Option<Session>);
+
+impl Editor {
+    pub fn edit(&mut self, mut args: Value, roots: &[PathBuf]) -> Response {
+        let obj = args
+            .as_object_mut()
+            .ok_or("expected a character edit object")?;
+        let action = obj.remove("action").unwrap_or(json!("update"));
+        let action = action.as_str().ok_or("invalid action")?;
+        if action == "close" {
+            if !obj.is_empty() {
+                return Err("close accepts no options".into());
+            }
+            self.0 = None;
+            return Ok((json!({"ok":true,"closed":true}), None));
+        }
+        let current = match action {
+            "create" => None,
+            "inspect" | "update" => Some(self.0.as_ref().ok_or("create a character first")?),
+            _ => return Err("expected create, update, inspect or close".into()),
+        };
+        if let Some(old) = current {
+            let mut recipe = serde_json::to_value(old.recipe()).map_err(|e| e.to_string())?;
+            if let Some(patch) = obj.remove("recipe") {
+                if action == "inspect" {
+                    return Err("inspect cannot change the recipe".into());
+                }
+                for (key, value) in patch.as_object().ok_or("recipe must be an object")? {
+                    recipe[key] = value.clone();
+                }
+            }
+            obj.insert("recipe".into(), recipe);
+        }
+        let req: Request = serde_json::from_value(args).map_err(|e| e.to_string())?;
+        validate(&req, roots, &mut BTreeSet::new())?;
+        let mut next = match current {
+            Some(old) => old.revised(req.recipe.clone())?,
+            None => Session::new(req.recipe.clone())?,
+        };
+        let (mut info, image) = outputs(&mut next, &req, roots)?;
+        if action == "inspect" {
+            info["recipe"] = json!(next.recipe());
+            let xyz = next.joint_positions(req.pose, req.phase)?;
+            info["joint_positions"] = json!(NAMES
+                .into_iter()
+                .zip(xyz)
+                .collect::<std::collections::BTreeMap<_, _>>());
+            info["coordinates"] = json!("metres, Z up");
+        }
+        self.0 = Some(next);
+        Ok((info, image))
+    }
+}
+
+/// Process one request per line. A bad edit rolls back; subsequent lines
+/// still run, and the final exit status reports any failures.
+pub fn stream(roots: &[PathBuf]) -> io::Result<bool> {
+    let mut editor = Editor::default();
+    let mut output = io::stdout().lock();
+    let mut ok = true;
+    for line in io::stdin().lines() {
+        let result = serde_json::from_str(&line?)
+            .map_err(|e| e.to_string())
+            .and_then(|v| editor.edit(v, roots));
+        let response = match result {
+            Ok((mut info, image)) => {
+                if let Some(png) = image {
+                    info["image_png_base64"] = json!(base64_encode(&png));
+                }
+                info
+            }
+            Err(e) => {
+                ok = false;
+                json!({"ok":false,"error":e})
+            }
+        };
+        writeln!(output, "{response}")?;
+        output.flush()?;
+    }
+    Ok(ok)
+}
+
+mod batch;
+pub use batch::{batch, batch_schema};
+
+fn call(params: &Value, roots: &[PathBuf], editor: &mut Editor) -> Response {
     let args = params.get("arguments").cloned().unwrap_or(json!({}));
     match params["name"].as_str() {
         Some("character_build") => execute(
             serde_json::from_value(args).map_err(|e| e.to_string())?,
             roots,
         ),
+        Some("character_edit") => editor.edit(args, roots),
+        Some("character_batch") => Ok((batch(args, roots)?, None)),
         Some("character_defaults") if args == json!({}) => {
             Ok((json!({"recipe":Recipe::default(),"bones":NAMES}), None))
         }
         _ => Err("unknown tool or invalid arguments".into()),
     }
 }
-fn rpc(msg: &Value, roots: &[PathBuf]) -> Option<Value> {
+fn rpc(msg: &Value, roots: &[PathBuf], editor: &mut Editor) -> Option<Value> {
     let error = |code: i32, message: &str| json!({"jsonrpc":"2.0","id":msg["id"],"error":{"code":code,"message":message}});
     if msg["jsonrpc"] != "2.0" || !msg["method"].is_string() {
         return Some(error(-32600, "Invalid request"));
@@ -189,16 +310,19 @@ fn rpc(msg: &Value, roots: &[PathBuf]) -> Option<Value> {
         "ping" => json!({}),
         "tools/list" => json!({"tools":[
           {"name":"character_build","description":"Generate a skinned humanoid with a texture and looping clips. Pass a full or partial recipe each time. Set image=true for a posed PNG. Outputs are optional.","inputSchema":schema()},
+          {"name":"character_edit","description":"One character per connection. Start with action=create. Update only changed recipe fields. Arrays replace. Inspect returns the full recipe and posed joints. Output and pose options apply once. Close frees the model.","inputSchema":edit_schema()},
+          {"name":"character_batch","description":"Build independent recipes in parallel with distinct output paths. Results follow input order.","inputSchema":batch_schema()},
           {"name":"character_defaults","description":"Read editable recipe defaults and valid joint names.","inputSchema":{"type":"object","additionalProperties":false,"properties":{}}}
         ]}),
         "tools/call" => {
-            match call(params, roots) {
+            match call(params, roots, editor) {
                 Ok((info, img)) => {
+                    let failed = info["ok"] == false;
                     let mut content = vec![json!({"type":"text","text":info.to_string()})];
                     if let Some(img) = img {
                         content.push(json!({"type":"image","data":base64_encode(&img),"mimeType":"image/png"}))
                     }
-                    json!({"content":content,"isError":false})
+                    json!({"content":content,"isError":failed})
                 }
                 Err(e) => json!({"content":[{"type":"text","text":e}],"isError":true}),
             }
@@ -208,10 +332,11 @@ fn rpc(msg: &Value, roots: &[PathBuf]) -> Option<Value> {
     Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
 }
 pub fn serve(roots: &[PathBuf]) -> io::Result<()> {
+    let mut editor = Editor::default();
     let mut output = io::stdout().lock();
     for line in io::stdin().lines() {
         let response = match serde_json::from_str(&line?) {
-            Ok(msg) => rpc(&msg, roots),
+            Ok(msg) => rpc(&msg, roots, &mut editor),
             Err(_) => Some(
                 json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}),
             ),

@@ -4,6 +4,9 @@ mod atlas;
 mod geometry;
 mod glb;
 mod rig;
+mod session;
+pub use session::Session;
+use std::sync::{Arc, OnceLock};
 pub mod workflow;
 
 use geometry::Group;
@@ -36,14 +39,14 @@ pub enum Detail {
     Standard,
     High,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Accessory {
     pub bone: String,
     pub code: String,
     pub color: String,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Recipe {
     pub name: String,
@@ -94,6 +97,15 @@ impl Default for Recipe {
     }
 }
 impl Recipe {
+    // These fields affect every generated part, the bind skeleton, or the
+    // boot samples used to keep walking and running clips grounded.
+    fn same_shape(&self, old: &Recipe) -> bool {
+        self.height == old.height
+            && self.build == old.build
+            && self.head_scale == old.head_scale
+            && self.detail == old.detail
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.name.trim().is_empty()
             || self.name.chars().count() > 64
@@ -156,7 +168,9 @@ pub struct Character {
     atlas: atlas::Atlas,
     recipe: Recipe,
     rig: Rig,
-    groups: Vec<Group>,
+    groups: Vec<Arc<Group>>,
+    palette: Vec<u32>,
+    motion: Arc<[OnceLock<Vec<Pose>>; 4]>,
 }
 impl Character {
     pub fn generate(recipe: Recipe) -> Result<Self, String> {
@@ -164,23 +178,54 @@ impl Character {
     }
     // Preview requests use vertex colors directly and need no UVs or texture.
     fn build(recipe: Recipe, textured: bool) -> Result<Self, String> {
-        recipe.validate()?;
-        let rig = rig::skeleton(&recipe);
-        let mut groups = anatomy::generate(&recipe, &rig)?;
-        for g in &mut groups {
-            g.finish()?;
+        let mut model = Self::assemble(recipe, None)?;
+        if textured {
+            model.texture()?;
         }
-        let atlas = if textured {
-            atlas::pack(&mut groups)?
-        } else {
-            atlas::Atlas::default()
-        };
+        Ok(model)
+    }
+    fn assemble(recipe: Recipe, previous: Option<&Character>) -> Result<Self, String> {
+        recipe.validate()?;
+        let palette = anatomy::palette(&recipe)?;
+        let rig = rig::skeleton(&recipe);
+        let groups = anatomy::generate(&recipe, &rig, previous)?;
+        let motion = previous
+            .filter(|p| recipe.same_shape(&p.recipe))
+            .map(|p| Arc::clone(&p.motion))
+            .unwrap_or_default();
         Ok(Self {
             recipe,
+            palette,
             rig,
             groups,
-            atlas,
+            motion,
+            atlas: atlas::Atlas::default(),
         })
+    }
+    fn texture(&mut self) -> Result<(), String> {
+        if self.atlas.tiles.is_empty() {
+            self.atlas = atlas::pack(&self.groups)?;
+        }
+        if self.atlas.png.is_empty() {
+            self.atlas.paint(&self.groups, &self.palette)?;
+        }
+        Ok(())
+    }
+    /// Posed joint locations in metres, Z up, in the same order as NAMES.
+    pub fn joint_positions(
+        &self,
+        clip: Option<Clip>,
+        phase: f64,
+    ) -> Result<[[f64; 3]; rig::COUNT], String> {
+        if !(0.0..=1.0).contains(&phase) {
+            return Err("phase must be 0–1".into());
+        }
+        let world = self.pose(clip, phase).transforms(&self.rig);
+        Ok(std::array::from_fn(|i| {
+            let (q, t) = world[i];
+            let p = q.rot(self.rig[i].origin) + t;
+            [p.x, p.y, p.z]
+        }))
     }
     pub fn recipe(&self) -> &Recipe {
         &self.recipe
@@ -208,7 +253,7 @@ impl Character {
         self.groups.iter().map(|g| g.tris.len()).sum()
     }
     pub fn glb(&self) -> Vec<u8> {
-        glb::export(self)
+        glb::Prepared::new(self).export(self)
     }
     pub fn atlas_png(&self) -> &[u8] {
         &self.atlas.png
@@ -229,23 +274,78 @@ impl Character {
         size: usize,
         view: &str,
     ) -> Result<Vec<u8>, String> {
-        use sculta_core::{render, Material, PolyMesh};
+        self.render(&mut None, pose, phase, size, view)
+    }
+    fn camera(&self, size: usize, view: &str) -> Option<sculta_core::render::Camera> {
+        if !matches!(view, "portrait" | "threequarter") {
+            return None;
+        }
+        let h = self.recipe.height;
+        let head = view == "portrait";
+        let z = if head {
+            rig::shape(v(0., 0., 1.72), &self.recipe).z
+        } else {
+            h * 0.535
+        };
+        Some(sculta_core::render::Camera {
+            eye: [h * 0.69, -h * 2., z + h * 0.20],
+            target: [0., 0., z],
+            up: [0., 0., 1.],
+            width: size,
+            height: size,
+            ortho_height: Some(h * if head { 0.53 } else { 1.27 }),
+            fov_y_degrees: None,
+        })
+    }
+
+    fn render(
+        &self,
+        cache: &mut Option<sculta_core::PolyMesh>,
+        pose: Option<Clip>,
+        phase: f64,
+        size: usize,
+        view: &str,
+    ) -> Result<Vec<u8>, String> {
+        use sculta_core::render;
         if !(128..=2048).contains(&size) || !(0.0..=1.0).contains(&phase) {
             return Err("size must be 128–2048 and phase 0–1".into());
         }
         let pose = self.pose(pose, phase);
         let world = pose.transforms(&self.rig);
+        let mesh = cache.get_or_insert_with(|| self.topology());
+        for (out, a) in mesh
+            .verts
+            .iter_mut()
+            .zip(self.groups.iter().flat_map(|g| &g.vertices))
+        {
+            *out = a.posed(&world, pose.face);
+        }
+        match self.camera(size, view) {
+            Some(camera) => render::render_camera_png_bytes(mesh, &camera),
+            None => render::render_view_png_with_options(
+                mesh,
+                size,
+                view,
+                render::PreviewOptions {
+                    hide_labels: true,
+                    transparent: false,
+                },
+            ),
+        }
+    }
+    fn topology(&self) -> sculta_core::PolyMesh {
+        use sculta_core::{Material, PolyMesh};
         let mut mesh = PolyMesh::new();
+        mesh.verts.reserve(self.vertices());
+        mesh.faces.reserve(self.triangles());
         mesh.smooth_angle_deg = Some(75.);
         mesh.weighted_normals = false;
         let mut materials = std::collections::BTreeMap::new();
         for g in &self.groups {
             let start = mesh.verts.len();
-            for a in &g.vertices {
-                mesh.verts.push(a.posed(&world, pose.face));
-            }
+            mesh.verts.resize(start + g.vertices.len(), V::ZERO);
             for &[a, b, c] in &g.tris {
-                let col = g.vertices[a].color;
+                let col = g.vertices[a].color.resolve(&self.palette);
                 let mat = *materials.entry(col).or_insert_with(|| {
                     let [r, g, b] = rgb(col);
                     let i = mesh.materials.len();
@@ -259,38 +359,8 @@ impl Character {
                 mesh.faces[i].mat_id = mat;
             }
         }
-        match view {
-            "portrait" | "threequarter" => {
-                let h = self.recipe.height;
-                let head = view == "portrait";
-                let z = if head {
-                    rig::shape(v(0., 0., 1.72), &self.recipe).z
-                } else {
-                    h * 0.535
-                };
-                render::render_camera_png_bytes(
-                    &mesh,
-                    &render::Camera {
-                        eye: [h * 0.69, -h * 2., z + h * 0.20],
-                        target: [0., 0., z],
-                        up: [0., 0., 1.],
-                        width: size,
-                        height: size,
-                        ortho_height: Some(h * if head { 0.53 } else { 1.27 }),
-                        fov_y_degrees: None,
-                    },
-                )
-            }
-            _ => render::render_view_png_with_options(
-                &mesh,
-                size,
-                view,
-                render::PreviewOptions {
-                    hide_labels: true,
-                    transparent: false,
-                },
-            ),
-        }
+
+        mesh
     }
 }
 

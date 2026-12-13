@@ -1,0 +1,7 @@
+{"action":"create","recipe":{"name":"Ranger","height":1.78,"build":1.08,"head_scale":0.94,"hair":"crop","ears":"human","skin":"#bd7654","hair_color":"#672f23","iris":"#68c498","goggles":false,"backpack":true,"scarf":true,"leather":"#653937","trousers":"#292e47","detail":"high"}}
+{"recipe":{"coat":"#26534c","accent":"#e79538","extras":[{"bone":"Chest","code":"badge = box(0.052,0.013,0.052) | rot(0,45,0) | move(-0.083,-0.137,0.045)","color":"#f0b353"}]},"pose":"walk","phase":0.37,"draft":true,"size":256,"preview":"Ranger-draft.png"}
+{"action":"inspect","pose":"run","phase":0.25}
+{"glb":"Ranger.glb","viewer":"Ranger.html","atlas":"Ranger-atlas.png","preview":"Ranger.png","size":640,"pose":"run","phase":0.18}
+{"recipe":{"detail":"standard"},"glb":"Ranger-standard.glb"}
+{"recipe":{"detail":"low"},"glb":"Ranger-low.glb"}
+{"action":"close"}

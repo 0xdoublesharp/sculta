@@ -64,7 +64,7 @@ fn padded_tiles_and_custom_accessory() {
             for c in &g.charts {
                 let t = tiles.next().unwrap();
                 for v in &g.vertices[c.range.clone()] {
-                    for (u, offset, len) in [(v.uv[0], t.x, t.w), (v.uv[1], t.y, t.h)] {
+                    for (u, offset, len) in [(t.uv(v.uv)[0], t.x, t.w), (t.uv(v.uv)[1], t.y, t.h)] {
                         assert!(
                             ((offset + 1) as f32..=(offset + len - 1) as f32).contains(&(u * 256.))
                         );
@@ -129,4 +129,121 @@ fn rejects_ambiguous_and_invalid_inputs() {
     assert!(workflow::execute(request, &[])
         .unwrap_err()
         .contains("duplicate"));
+}
+
+#[test]
+fn cached_revisions_match_fresh_exports() {
+    use std::sync::Arc;
+    let mut recipe = Recipe::default();
+    let mut s = crate::Session::new(recipe.clone()).unwrap();
+    let original = s.glb().unwrap().to_vec();
+    let original_body = Arc::clone(&s.model.groups[0]);
+    let original_tiles = Arc::clone(&s.model.atlas.tiles);
+    let original_png = Arc::clone(&s.model.atlas.png);
+    let original_motion = Arc::clone(&s.model.motion);
+    for mask in 0..16 {
+        let mut selection = recipe.clone();
+        selection.clips = recipe
+            .clips
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| mask & (1 << i) != 0)
+            .map(|(_, c)| *c)
+            .collect();
+        if mask % 2 == 0 {
+            selection.clips.reverse();
+        }
+        s.update(selection.clone()).unwrap();
+        assert!(
+            s.glb().unwrap() == Character::generate(selection).unwrap().glb(),
+            "mask {mask}"
+        );
+    }
+    assert!(s.glb().unwrap() == original);
+    assert!(Arc::ptr_eq(&original_body, &s.model.groups[0]));
+    assert!(Arc::ptr_eq(&original_png, &s.model.atlas.png));
+    assert!(Arc::ptr_eq(&original_motion, &s.model.motion));
+    recipe.coat = recipe.skin.clone();
+    s.update(recipe.clone()).unwrap();
+    assert!(s.model.atlas.png.is_empty());
+    assert!(Arc::ptr_eq(&original_tiles, &s.model.atlas.tiles));
+    assert!(Arc::ptr_eq(&original_body, &s.model.groups[0]));
+    assert!(s.glb().unwrap() == Character::generate(recipe.clone()).unwrap().glb());
+    let rowan: Recipe = serde_json::from_str(include_str!("../examples/rowan.json")).unwrap();
+    for step in 0..13 {
+        match step {
+            0 => recipe.skin = "#807090".into(),
+            1 => recipe.extras = rowan.extras.clone(),
+            2 => recipe.extras[0].color = "#001122".into(),
+            3 => recipe.extras[0].bone = "LeftHand".into(),
+            4 => recipe.hair = Hair::Bald,
+            5 => {
+                recipe.goggles = false;
+                recipe.scarf = false;
+                recipe.backpack = false;
+            }
+            6 => {
+                recipe.hair = Hair::Bun;
+                recipe.backpack = true;
+                recipe.scarf = true;
+                recipe.eye_scale = 1.1;
+                recipe.ears = crate::Ears::Human;
+            }
+            7 => recipe.head_scale = 0.91,
+            8 => recipe.height = 1.92,
+            9 => recipe.build = 1.24,
+            10 => recipe.detail = Detail::Low,
+            11 => recipe = rowan.clone(),
+            _ => recipe = Recipe::default(),
+        }
+        s.update(recipe.clone()).unwrap();
+        if step <= 6 {
+            assert!(Arc::ptr_eq(&original_body, &s.model.groups[0]));
+        }
+        if step == 1 || step == 2 {
+            assert!(Arc::ptr_eq(&original_tiles, &s.model.atlas.tiles));
+        }
+        if step == 7 {
+            assert!(!Arc::ptr_eq(&original_motion, &s.model.motion));
+        }
+        let fresh = Character::generate(recipe.clone()).unwrap();
+        assert!(s.glb().unwrap() == fresh.glb(), "step {step}");
+        assert_eq!(
+            s.joint_positions(Some(Clip::Run), 0.3).unwrap(),
+            fresh.joint_positions(Some(Clip::Run), 0.3).unwrap()
+        );
+    }
+    assert!(s.glb().unwrap() == original);
+    assert!(s
+        .update(Recipe {
+            height: f64::NAN,
+            ..recipe
+        })
+        .is_err());
+    assert!(s.glb().unwrap() == original);
+}
+
+#[test]
+fn preview_cache_refreshes_after_pose_color_and_shape_edits() {
+    let mut recipe = Recipe {
+        detail: Detail::Low,
+        ..Default::default()
+    };
+    let mut session = crate::Session::new(recipe.clone()).unwrap();
+    for i in 0..4 {
+        match i {
+            2 => recipe.iris = "#008844".into(),
+            3 => recipe.hair = Hair::Crop,
+            _ => {}
+        }
+        session.update(recipe.clone()).unwrap();
+        let phase = i as f64 / 5.;
+        let fresh = crate::Session::new(recipe.clone()).unwrap();
+        let preview =
+            |s: &crate::Session| s.preview(Some(Clip::Walk), phase, 144, "front").unwrap();
+        let draft = |s: &crate::Session| s.draft(Some(Clip::Walk), phase, 144, "portrait").unwrap();
+        assert!(preview(&session) == preview(&fresh));
+        assert!(draft(&session) == draft(&fresh));
+        assert!(session.model.atlas.tiles.is_empty());
+    }
 }

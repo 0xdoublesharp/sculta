@@ -1,78 +1,145 @@
 //! A small explorer. Dimensions are authored in a two-metre reference pose.
 //! Rings cross joints so the same skin spans both sides of a bend.
 use crate::{
-    color,
     geometry::{row as r, Bind, Group},
     rig::{shape, Rig, CHEST, HEAD, HIPS, NAMES, NECK, SPINE},
-    v, Ears, Hair, Recipe,
+    v, Character, Ears, Hair, Recipe,
 };
-const GOLD: u32 = 0xffba51;
-const CREAM: u32 = 0xffe4b3;
-const INK: u32 = 0x211829;
-const SOLE: u32 = 0x241f30;
-fn tint(c: u32, by: f64) -> u32 {
+
+use std::sync::Arc;
+use Ink::{Dye, Solid};
+
+// Store the source of a color, even if two recipe fields currently have
+// the same RGB value. Changing a swatch never requires tessellation.
+#[derive(Clone, Copy)]
+pub(crate) enum Ink {
+    Solid(u32),
+    Dye(usize, f64),
+}
+const GOLD: Ink = Solid(0xffba51);
+const CREAM: Ink = Solid(0xffe4b3);
+const INK: Ink = Solid(0x211829);
+const SOLE: Ink = Solid(0x241f30);
+const SKIN: Ink = Dye(0, 1.);
+const HAIR: Ink = Dye(1, 1.);
+const COAT: Ink = Dye(2, 1.);
+const TRIM: Ink = Dye(3, 1.);
+const LEATHER: Ink = Dye(4, 1.);
+const PANTS: Ink = Dye(5, 1.);
+const IRIS: Ink = Dye(6, 1.);
+const EXTRA: usize = 7;
+
+pub fn palette(recipe: &Recipe) -> Result<Vec<u32>, String> {
+    [
+        &recipe.skin,
+        &recipe.hair_color,
+        &recipe.coat,
+        &recipe.accent,
+        &recipe.leather,
+        &recipe.trousers,
+        &recipe.iris,
+    ]
+    .into_iter()
+    .chain(recipe.extras.iter().map(|e| &e.color))
+    .map(|s| crate::color(s))
+    .collect()
+}
+fn tint(c: Ink, by: f64) -> Ink {
+    match c {
+        Dye(i, t) => Dye(i, t * by),
+        Solid(c) => Solid(scale(c, by)),
+    }
+}
+fn scale(c: u32, by: f64) -> u32 {
+    if by == 1. {
+        return c;
+    }
     [0, 8, 16].iter().fold(0, |rgb, &k| {
         rgb | (((f64::from((c >> k) & 255) * by).min(255.) as u32) << k)
     })
 }
-struct Paint {
-    skin: u32,
-    hair: u32,
-    coat: u32,
-    trim: u32,
-    leather: u32,
-    pants: u32,
-    iris: u32,
-}
-pub fn generate(recipe: &Recipe, rig: &Rig) -> Result<Vec<Group>, String> {
-    let p = Paint {
-        skin: color(&recipe.skin)?,
-        hair: color(&recipe.hair_color)?,
-        coat: color(&recipe.coat)?,
-        trim: color(&recipe.accent)?,
-        leather: color(&recipe.leather)?,
-        pants: color(&recipe.trousers)?,
-        iris: color(&recipe.iris)?,
-    };
-    let mut groups = vec![];
-    let mut group = |name: &str| {
-        groups.push(Group::new(name, recipe.detail));
-        groups.len() - 1
-    };
-    let (body, head, face, hair, clothes, boots, gear, pack) = (
-        group("Body"),
-        group("Head"),
-        group("Expression"),
-        group("Hair"),
-        group("Jacket"),
-        group("Boots"),
-        group("Accessories"),
-        group("Backpack"),
-    );
-    head_shape(&mut groups[head], recipe, &p);
-    features(&mut groups[face], recipe, &p);
-    locks(&mut groups[hair], recipe, &p);
-    jacket(&mut groups[clothes], &p);
-    for (s, b) in [(1., 6), (-1., 14)] {
-        arm(&mut groups[clothes], &p, s, b);
-        hand(&mut groups[body], &p, s, b + 3);
-        leg(&mut groups[body], &p, s, b + 4);
-        boot(&mut groups[boots], &p, s, b + 5);
-    }
-    accessories(&mut groups[gear], recipe, &p);
-    if recipe.backpack {
-        satchel(&mut groups[pack], &p);
-    }
-    groups.retain(|g| !g.tris.is_empty());
-    for g in &mut groups {
-        for a in &mut g.vertices {
-            let pos = shape(a.p, recipe);
-            a.blink = shape(a.p + a.blink, recipe) - pos;
-            a.smile = shape(a.p + a.smile, recipe) - pos;
-            a.p = pos;
+impl Ink {
+    pub fn resolve(self, palette: &[u32]) -> u32 {
+        match self {
+            Solid(c) => c,
+            Dye(i, by) => scale(palette[i], by),
         }
     }
+}
+
+pub fn generate(
+    recipe: &Recipe,
+    rig: &Rig,
+    previous: Option<&Character>,
+) -> Result<Vec<Arc<Group>>, String> {
+    let mut groups = vec![];
+    let previous = previous.filter(|old| recipe.same_shape(&old.recipe));
+    // Keep the export order stable, including when an optional group vanishes.
+    let mut part =
+        |name: &str, unchanged: bool, build: &dyn Fn(&mut Group)| -> Result<(), String> {
+            if unchanged {
+                if let Some(model) = previous {
+                    if let Some(old) = model.groups.iter().find(|g| g.name == name) {
+                        groups.push(Arc::clone(old));
+                    }
+                    return Ok(());
+                }
+            }
+            let mut group = Group::new(name, recipe.detail);
+            build(&mut group);
+            if !group.tris.is_empty() {
+                for a in &mut group.vertices {
+                    let pos = shape(a.p, recipe);
+                    a.blink = shape(a.p + a.blink, recipe) - pos;
+                    a.smile = shape(a.p + a.smile, recipe) - pos;
+                    a.p = pos;
+                }
+                group.finish()?;
+                groups.push(Arc::new(group));
+            }
+            Ok(())
+        };
+    let old = previous.map_or(recipe, |m| &m.recipe);
+    part("Body", true, &|g| {
+        for (s, b) in [(1., 6), (-1., 14)] {
+            hand(g, s, b + 3);
+            leg(g, s, b + 4);
+        }
+    })?;
+    part("Head", old.ears == recipe.ears, &|g| head_shape(g, recipe))?;
+    part("Expression", old.eye_scale == recipe.eye_scale, &|g| {
+        features(g, recipe)
+    })?;
+    part("Hair", old.hair == recipe.hair, &|g| locks(g, recipe))?;
+    part("Jacket", true, &|g| {
+        jacket(g);
+        arm(g, 1., 6);
+        arm(g, -1., 14);
+    })?;
+    part("Boots", true, &|g| {
+        boot(g, 1., 11);
+        boot(g, -1., 19);
+    })?;
+    part(
+        "Accessories",
+        old.scarf == recipe.scarf && old.goggles == recipe.goggles,
+        &|g| accessories(g, recipe),
+    )?;
+    if recipe.backpack {
+        part("Backpack", old.backpack, &satchel)?;
+    }
     for (i, extra) in recipe.extras.iter().enumerate() {
+        let name = format!("{}_{}", extra.bone, i);
+        if old
+            .extras
+            .get(i)
+            .is_some_and(|e| e.bone == extra.bone && e.code == extra.code)
+        {
+            if let Some(group) = previous.and_then(|m| m.groups.iter().find(|g| g.name == name)) {
+                groups.push(Arc::clone(group));
+                continue;
+            }
+        }
         let bone = NAMES
             .iter()
             .position(|n| *n == extra.bone)
@@ -88,8 +155,8 @@ pub fn generate(recipe: &Recipe, rig: &Rig) -> Result<Vec<Group>, String> {
                 "extras[{i}] needs 1–20000 faces and exact booleans"
             ));
         }
-        let mut g = Group::new(&format!("{}_{}", extra.bone, i), recipe.detail);
-        let c = color(&extra.color)?;
+        let mut g = Group::new(&name, recipe.detail);
+        let c = Dye(EXTRA + i, 1.);
         for &pt in &m.verts {
             g.point(
                 pt + rig[bone].origin,
@@ -101,13 +168,14 @@ pub fn generate(recipe: &Recipe, rig: &Rig) -> Result<Vec<Group>, String> {
         for fi in 0..m.faces.len() {
             g.tris.extend(m.triangulate_face(fi));
         }
-        groups.push(g);
+        g.finish()?;
+        groups.push(Arc::new(g));
     }
     Ok(groups)
 }
-fn head_shape(g: &mut Group, o: &Recipe, p: &Paint) {
+fn head_shape(g: &mut Group, o: &Recipe) {
     g.profile(
-        p.skin,
+        SKIN,
         &[
             r(0., 0., 1.34, 0.072, 0.075),
             r(0., 0., 1.45, 0.077, 0.076),
@@ -117,7 +185,7 @@ fn head_shape(g: &mut Group, o: &Recipe, p: &Paint) {
         |z| Bind::smooth(NECK, HEAD, (z - 1.42) / 0.12),
     );
     g.profile(
-        p.skin,
+        SKIN,
         &[
             r(0., -0.036, 1.497, 0.046, 0.071),
             r(0., -0.031, 1.517, 0.112, 0.12),
@@ -137,7 +205,7 @@ fn head_shape(g: &mut Group, o: &Recipe, p: &Paint) {
     );
     g.ball(
         HEAD,
-        tint(p.skin, 1.055),
+        tint(SKIN, 1.055),
         v(0., -0.199, 1.637),
         0.023,
         0.022,
@@ -145,10 +213,10 @@ fn head_shape(g: &mut Group, o: &Recipe, p: &Paint) {
     );
     for s in [-1., 1.] {
         let ear = |x: f64, z: f64| v(s * x, 0., z);
-        g.ball(HEAD, p.skin, ear(0.236, 1.66), 0.057, 0.032, 0.067);
+        g.ball(HEAD, SKIN, ear(0.236, 1.66), 0.057, 0.032, 0.067);
         g.ball(
             HEAD,
-            tint(p.skin, 0.76),
+            tint(SKIN, 0.76),
             v(s * 0.254, -0.026, 1.664),
             0.026,
             0.012,
@@ -157,7 +225,7 @@ fn head_shape(g: &mut Group, o: &Recipe, p: &Paint) {
         if o.ears == Ears::Elf {
             g.tube(
                 HEAD,
-                p.skin,
+                SKIN,
                 &[
                     (ear(0.23, 1.654), 0.045),
                     (ear(0.284, 1.691), 0.038),
@@ -166,7 +234,7 @@ fn head_shape(g: &mut Group, o: &Recipe, p: &Paint) {
             );
             g.tube(
                 HEAD,
-                tint(p.skin, 0.8),
+                tint(SKIN, 0.8),
                 &[
                     (v(s * 0.254, -0.024, 1.663), 0.016),
                     (v(s * 0.283, -0.024, 1.688), 0.018),
@@ -175,14 +243,7 @@ fn head_shape(g: &mut Group, o: &Recipe, p: &Paint) {
             );
         }
         g.ball(HEAD, GOLD, v(0.255 * s, -0.028, 1.608), 0.014, 0.012, 0.014);
-        g.ball(
-            HEAD,
-            p.iris,
-            v(0.255 * s, -0.029, 1.577),
-            0.012,
-            0.011,
-            0.019,
-        );
+        g.ball(HEAD, IRIS, v(0.255 * s, -0.029, 1.577), 0.012, 0.011, 0.019);
         for (x, y, z) in [
             (0.122, -0.171, 1.627),
             (0.147, -0.155, 1.63),
@@ -190,7 +251,7 @@ fn head_shape(g: &mut Group, o: &Recipe, p: &Paint) {
         ] {
             g.ball(
                 HEAD,
-                tint(p.skin, 0.63),
+                tint(SKIN, 0.63),
                 v(x * s, y, z),
                 0.0048,
                 0.0048,
@@ -199,7 +260,7 @@ fn head_shape(g: &mut Group, o: &Recipe, p: &Paint) {
         }
     }
 }
-fn features(g: &mut Group, o: &Recipe, p: &Paint) {
+fn features(g: &mut Group, o: &Recipe) {
     for s in [-1., 1.] {
         let x = 0.096 * s;
         let first = g.vertices.len();
@@ -216,7 +277,7 @@ fn features(g: &mut Group, o: &Recipe, p: &Paint) {
         );
         g.ball(
             HEAD,
-            0xfff6df,
+            Solid(0xfff6df),
             eye(0., -0.19, -0.001),
             0.049 * k,
             0.017,
@@ -232,7 +293,7 @@ fn features(g: &mut Group, o: &Recipe, p: &Paint) {
         );
         g.ball(
             HEAD,
-            p.iris,
+            IRIS,
             eye(-0.004, -0.207, -0.004),
             0.032 * k,
             0.013,
@@ -248,7 +309,7 @@ fn features(g: &mut Group, o: &Recipe, p: &Paint) {
         );
         g.ball(
             HEAD,
-            0xffffff,
+            Solid(0xffffff),
             eye(-0.015, -0.225, 0.025),
             0.010 * k,
             0.004,
@@ -256,7 +317,7 @@ fn features(g: &mut Group, o: &Recipe, p: &Paint) {
         );
         g.ball(
             HEAD,
-            0xfffdec,
+            Solid(0xfffdec),
             eye(0.011, -0.221, -0.018),
             0.004 * k,
             0.003,
@@ -269,7 +330,7 @@ fn features(g: &mut Group, o: &Recipe, p: &Paint) {
         }
         g.line(
             HEAD,
-            p.hair,
+            HAIR,
             v(s * 0.049, -0.198, 1.777),
             v(s * 0.088, -0.2, 1.807),
             v(s * 0.147, -0.154, 1.789),
@@ -279,7 +340,7 @@ fn features(g: &mut Group, o: &Recipe, p: &Paint) {
     let first = g.vertices.len();
     g.line(
         HEAD,
-        0x642435,
+        Solid(0x642435),
         v(-0.047, -0.189, 1.593),
         v(0., -0.204, 1.566),
         v(0.047, -0.189, 1.593),
@@ -290,15 +351,15 @@ fn features(g: &mut Group, o: &Recipe, p: &Paint) {
         a.smile = v(0.2 * a.p.x, 0., 0.024 * t - 0.004);
     }
 }
-fn locks(g: &mut Group, o: &Recipe, p: &Paint) {
+fn locks(g: &mut Group, o: &Recipe) {
     if o.hair == Hair::Bald {
         return;
     }
-    let dark = tint(p.hair, 0.78);
-    let light = tint(p.hair, 1.29);
+    let dark = tint(HAIR, 0.78);
+    let light = tint(HAIR, 1.29);
     g.ball(HEAD, dark, v(0., 0.079, 1.804), 0.259, 0.179, 0.23);
     g.profile(
-        p.hair,
+        HAIR,
         &[
             r(0., 0.014, 1.815, 0.246, 0.213),
             r(0., 0.014, 1.855, 0.265, 0.228),
@@ -312,7 +373,7 @@ fn locks(g: &mut Group, o: &Recipe, p: &Paint) {
     for s in [-1., 1.] {
         g.tube(
             HEAD,
-            p.hair,
+            HAIR,
             &[
                 (v(s * 0.159, -0.084, 1.929), 0.081),
                 (v(s * 0.209, -0.09, 1.835), 0.066),
@@ -324,7 +385,7 @@ fn locks(g: &mut Group, o: &Recipe, p: &Paint) {
             let a = j as f64 * 0.6;
             g.ball(
                 HEAD,
-                if j % 2 == 0 { p.hair } else { dark },
+                if j % 2 == 0 { HAIR } else { dark },
                 v(s * 0.181 * a.cos(), 0.067 + 0.125 * a.sin(), 1.762),
                 0.086,
                 0.069,
@@ -336,7 +397,7 @@ fn locks(g: &mut Group, o: &Recipe, p: &Paint) {
                 let t = j as f64;
                 g.ball(
                     HEAD,
-                    if j % 2 == 0 { p.hair } else { light },
+                    if j % 2 == 0 { HAIR } else { light },
                     v(
                         s * (0.222 + 0.014 * (j % 2) as f64),
                         0.07 - 0.035 * t,
@@ -350,7 +411,7 @@ fn locks(g: &mut Group, o: &Recipe, p: &Paint) {
             g.ring(HEAD, GOLD, v(s * 0.239, -0.123, 1.309), 0.039, 0.04, 0.02);
             g.tube(
                 HEAD,
-                p.hair,
+                HAIR,
                 &[
                     (v(s * 0.24, -0.122, 1.296), 0.029),
                     (v(s * 0.252, -0.139, 1.24), 0.045),
@@ -372,7 +433,7 @@ fn locks(g: &mut Group, o: &Recipe, p: &Paint) {
         let dir = if i < 2 { 1. } else { -1. };
         g.tube(
             HEAD,
-            if i == 1 || i == 3 { light } else { p.hair },
+            if i == 1 || i == 3 { light } else { HAIR },
             &[
                 (v(x + 0.082 * dir, -0.14, 1.961), 0.058),
                 (v(x + 0.045 * dir, -0.176, 1.895), 0.069),
@@ -382,14 +443,14 @@ fn locks(g: &mut Group, o: &Recipe, p: &Paint) {
         );
     }
     if o.hair == Hair::Bun {
-        g.ring(HEAD, p.trim, v(0., 0.128, 2.013), 0.095, 0.091, 0.027);
-        g.ball(HEAD, p.hair, v(0., 0.14, 2.096), 0.14, 0.122, 0.119);
+        g.ring(HEAD, TRIM, v(0., 0.128, 2.013), 0.095, 0.091, 0.027);
+        g.ball(HEAD, HAIR, v(0., 0.14, 2.096), 0.14, 0.122, 0.119);
         g.ball(HEAD, light, v(-0.067, 0.09, 2.113), 0.072, 0.061, 0.081);
     }
 }
-fn jacket(g: &mut Group, p: &Paint) {
+fn jacket(g: &mut Group) {
     g.profile(
-        p.coat,
+        COAT,
         &[
             r(0., 0., 0.803, 0.241, 0.166),
             r(0., 0., 0.819, 0.248, 0.177),
@@ -413,10 +474,10 @@ fn jacket(g: &mut Group, p: &Paint) {
         },
     );
     g.ring(HIPS, CREAM, v(0., 0., 0.839), 0.25, 0.182, 0.012);
-    g.ring(SPINE, p.leather, v(0., 0., 0.986), 0.20, 0.151, 0.044);
+    g.ring(SPINE, LEATHER, v(0., 0., 0.986), 0.20, 0.151, 0.044);
     g.ring(
         SPINE,
-        tint(p.leather, 1.35),
+        tint(LEATHER, 1.35),
         v(0., 0., 1.014),
         0.201,
         0.152,
@@ -439,7 +500,7 @@ fn jacket(g: &mut Group, p: &Paint) {
         );
         g.line(
             CHEST,
-            tint(p.coat, 0.66),
+            tint(COAT, 0.66),
             v(s * 0.153, -0.106, 1.357),
             v(s * 0.127, -0.145, 1.202),
             v(s * 0.122, -0.104, 1.048),
@@ -455,21 +516,14 @@ fn jacket(g: &mut Group, p: &Paint) {
     );
     for (z, d) in [(1.084, 0.14), (1.167, 0.148), (1.25, 0.154), (1.328, 0.142)] {
         let b = if z < 1.144 { SPINE } else { CHEST };
-        g.disc(b, tint(p.coat, 0.64), v(0., -d, z), 0.021, 0.009);
+        g.disc(b, tint(COAT, 0.64), v(0., -d, z), 0.021, 0.009);
         g.disc(b, GOLD, v(0., -d - 0.009, z), 0.013, 0.006);
     }
     // Leather belt pouch and overlapping flap.
+    g.ring(HIPS, LEATHER, v(-0.171, -0.108, 0.923), 0.079, 0.052, 0.083);
     g.ring(
         HIPS,
-        p.leather,
-        v(-0.171, -0.108, 0.923),
-        0.079,
-        0.052,
-        0.083,
-    );
-    g.ring(
-        HIPS,
-        tint(p.leather, 1.35),
+        tint(LEATHER, 1.35),
         v(-0.171, -0.12, 0.956),
         0.082,
         0.054,
@@ -477,9 +531,9 @@ fn jacket(g: &mut Group, p: &Paint) {
     );
     g.disc(HIPS, GOLD, v(-0.171, -0.175, 0.931), 0.013, 0.008);
 }
-fn arm(g: &mut Group, p: &Paint, s: f64, b: usize) {
+fn arm(g: &mut Group, s: f64, b: usize) {
     g.profile(
-        p.coat,
+        COAT,
         &[
             r(s * 0.446, -0.022, 0.86, 0.059, 0.061),
             r(s * 0.432, -0.018, 0.919, 0.078, 0.076),
@@ -496,7 +550,7 @@ fn arm(g: &mut Group, p: &Paint, s: f64, b: usize) {
     );
     g.ring(
         b + 1,
-        tint(p.coat, 1.16),
+        tint(COAT, 1.16),
         v(s * 0.274, 0., 1.301),
         0.117,
         0.114,
@@ -505,7 +559,7 @@ fn arm(g: &mut Group, p: &Paint, s: f64, b: usize) {
     g.ring(b + 1, CREAM, v(s * 0.295, 0., 1.255), 0.107, 0.111, 0.012);
     g.ring(
         b + 2,
-        p.leather,
+        LEATHER,
         v(s * 0.431, -0.018, 0.914),
         0.09,
         0.088,
@@ -514,16 +568,16 @@ fn arm(g: &mut Group, p: &Paint, s: f64, b: usize) {
     g.ring(b + 2, GOLD, v(s * 0.412, -0.006, 0.958), 0.100, 0.099, 0.01);
     g.ring(
         b + 2,
-        tint(p.leather, 1.3),
+        tint(LEATHER, 1.3),
         v(s * 0.454, -0.027, 0.865),
         0.096,
         0.094,
         0.016,
     );
 }
-fn hand(g: &mut Group, p: &Paint, s: f64, b: usize) {
+fn hand(g: &mut Group, s: f64, b: usize) {
     let a = |x: f64, y, z| v(x * s, y, z);
-    g.ball(b, p.skin, a(0.468, -0.034, 0.817), 0.054, 0.063, 0.084);
+    g.ball(b, SKIN, a(0.468, -0.034, 0.817), 0.054, 0.063, 0.084);
     for i in 0..4 {
         let t = i as f64;
         let y = -0.077 + 0.029 * t;
@@ -531,27 +585,27 @@ fn hand(g: &mut Group, p: &Paint, s: f64, b: usize) {
         let end = a(0.467, y - 0.004, z);
         g.tube(
             b,
-            p.skin,
+            SKIN,
             &[
                 (a(0.469, y, 0.8), 0.021),
                 (a(0.48, y, 0.753), 0.019),
                 (end, 0.015),
             ],
         );
-        g.ball(b, p.skin, end, 0.015, 0.015, 0.015);
+        g.ball(b, SKIN, end, 0.015, 0.015, 0.015);
     }
     g.bar(
         b,
-        p.skin,
+        SKIN,
         a(0.436, -0.054, 0.832),
         a(0.429, -0.111, 0.767),
         0.024,
     );
-    g.ball(b, p.skin, a(0.429, -0.111, 0.767), 0.024, 0.024, 0.024);
+    g.ball(b, SKIN, a(0.429, -0.111, 0.767), 0.024, 0.024, 0.024);
 }
-fn leg(g: &mut Group, p: &Paint, s: f64, b: usize) {
+fn leg(g: &mut Group, s: f64, b: usize) {
     g.profile(
-        p.pants,
+        PANTS,
         &[
             r(0.144 * s, 0., 0.154, 0.065, 0.075),
             r(0.141 * s, 0., 0.329, 0.089, 0.089),
@@ -574,17 +628,17 @@ fn leg(g: &mut Group, p: &Paint, s: f64, b: usize) {
     );
     g.ring(
         b,
-        tint(p.pants, 1.62),
+        tint(PANTS, 1.62),
         v(s * 0.129, 0., 0.62),
         0.105,
         0.108,
         0.024,
     );
 }
-fn boot(g: &mut Group, p: &Paint, s: f64, b: usize) {
+fn boot(g: &mut Group, s: f64, b: usize) {
     let x = s * 0.144;
     g.profile(
-        p.leather,
+        LEATHER,
         &[
             r(x, 0., 0.093, 0.094, 0.104),
             r(x, 0., 0.195, 0.084, 0.084),
@@ -594,19 +648,12 @@ fn boot(g: &mut Group, p: &Paint, s: f64, b: usize) {
         |z| Bind::smooth(b + 1, b, (z - 0.1) / 0.09),
     );
     g.ring(b, CREAM, v(x, 0., 0.367), 0.11, 0.106, 0.028);
-    g.ring(
-        b,
-        tint(p.leather, 1.32),
-        v(x, 0., 0.321),
-        0.115,
-        0.11,
-        0.028,
-    );
-    g.ring(b, p.leather, v(x, 0., 0.214), 0.101, 0.093, 0.017);
+    g.ring(b, tint(LEATHER, 1.32), v(x, 0., 0.321), 0.115, 0.11, 0.028);
+    g.ring(b, LEATHER, v(x, 0., 0.214), 0.101, 0.093, 0.017);
     g.disc(b, GOLD, v(x + s * 0.037, -0.10, 0.305), 0.021, 0.012);
     let foot_start = g.vertices.len();
     g.profile(
-        p.leather,
+        LEATHER,
         &[
             r(x, -0.07, 0.044, 0.117, 0.192),
             r(x, -0.074, 0.082, 0.119, 0.186),
@@ -617,7 +664,14 @@ fn boot(g: &mut Group, p: &Paint, s: f64, b: usize) {
         |_| (b + 1).into(),
     );
     g.ring(b + 1, SOLE, v(x, -0.075, 0.029), 0.126, 0.198, 0.029);
-    g.ring(b + 1, 0xd78346, v(x, -0.075, 0.064), 0.123, 0.193, 0.009);
+    g.ring(
+        b + 1,
+        Solid(0xd78346),
+        v(x, -0.075, 0.064),
+        0.123,
+        0.193,
+        0.009,
+    );
     for i in 0..3 {
         let t = i as f64;
         let y = -0.118 + 0.023 * t;
@@ -633,21 +687,14 @@ fn boot(g: &mut Group, p: &Paint, s: f64, b: usize) {
         a.bind = Bind::smooth(b + 1, b + 2, (-a.p.y - 0.085) / 0.09);
     }
 }
-fn accessories(g: &mut Group, o: &Recipe, p: &Paint) {
+fn accessories(g: &mut Group, o: &Recipe) {
     if o.scarf {
-        g.ring(
-            NECK,
-            tint(p.trim, 0.78),
-            v(0., 0., 1.409),
-            0.179,
-            0.15,
-            0.058,
-        );
-        g.ring(NECK, p.trim, v(0., 0., 1.455), 0.17, 0.155, 0.041);
-        g.ball(CHEST, p.trim, v(0.123, -0.111, 1.412), 0.055, 0.051, 0.051);
+        g.ring(NECK, tint(TRIM, 0.78), v(0., 0., 1.409), 0.179, 0.15, 0.058);
+        g.ring(NECK, TRIM, v(0., 0., 1.455), 0.17, 0.155, 0.041);
+        g.ball(CHEST, TRIM, v(0.123, -0.111, 1.412), 0.055, 0.051, 0.051);
         g.tube(
             CHEST,
-            p.trim,
+            TRIM,
             &[
                 (v(0.127, -0.124, 1.416), 0.031),
                 (v(0.111, -0.157, 1.315), 0.043),
@@ -656,10 +703,10 @@ fn accessories(g: &mut Group, o: &Recipe, p: &Paint) {
             ],
         );
         g.disc(CHEST, GOLD, v(0.122, -0.163, 1.413), 0.029, 0.011);
-        g.disc(CHEST, p.iris, v(0.122, -0.174, 1.413), 0.016, 0.007);
+        g.disc(CHEST, IRIS, v(0.122, -0.174, 1.413), 0.016, 0.007);
     }
     if o.goggles {
-        g.ring(HEAD, p.leather, v(0., 0., 1.911), 0.27, 0.223, 0.032);
+        g.ring(HEAD, LEATHER, v(0., 0., 1.911), 0.27, 0.223, 0.032);
         g.bar(
             HEAD,
             GOLD,
@@ -669,13 +716,13 @@ fn accessories(g: &mut Group, o: &Recipe, p: &Paint) {
         );
         for s in [-1., 1.] {
             let a = |y| v(s * 0.108, y, 1.934);
-            g.disc(HEAD, tint(p.leather, 0.74), a(-0.196), 0.103, 0.038);
+            g.disc(HEAD, tint(LEATHER, 0.74), a(-0.196), 0.103, 0.038);
             g.disc(HEAD, GOLD, a(-0.228), 0.092, 0.021);
             g.disc(HEAD, INK, a(-0.249), 0.076, 0.01);
-            g.ball(HEAD, 0x22516a, a(-0.261), 0.067, 0.018, 0.067);
+            g.ball(HEAD, Solid(0x22516a), a(-0.261), 0.067, 0.018, 0.067);
             g.line(
                 HEAD,
-                0x84e1e5,
+                Solid(0x84e1e5),
                 a(-0.277) + v(-0.043, 0., 0.007),
                 a(-0.282) + v(-0.039, 0., 0.042),
                 a(-0.278) + v(0.004, 0., 0.047),
@@ -693,11 +740,11 @@ fn accessories(g: &mut Group, o: &Recipe, p: &Paint) {
         }
     }
 }
-fn satchel(g: &mut Group, p: &Paint) {
-    g.ring(CHEST, p.leather, v(0., 0.19, 1.186), 0.215, 0.128, 0.207);
+fn satchel(g: &mut Group) {
+    g.ring(CHEST, LEATHER, v(0., 0.19, 1.186), 0.215, 0.128, 0.207);
     g.ring(
         CHEST,
-        tint(p.leather, 1.36),
+        tint(LEATHER, 1.36),
         v(0., 0.229, 1.294),
         0.217,
         0.121,
@@ -706,7 +753,7 @@ fn satchel(g: &mut Group, p: &Paint) {
     for s in [-1., 1.] {
         g.line(
             CHEST,
-            p.leather,
+            LEATHER,
             v(s * 0.145, -0.102, 1.026),
             v(s * 0.226, -0.173, 1.314),
             v(s * 0.137, 0., 1.413),
@@ -714,7 +761,7 @@ fn satchel(g: &mut Group, p: &Paint) {
         );
         g.bar(
             CHEST,
-            p.leather,
+            LEATHER,
             v(0.127 * s, 0.291, 1.01),
             v(0.127 * s, 0.339, 1.358),
             0.025,
@@ -723,7 +770,7 @@ fn satchel(g: &mut Group, p: &Paint) {
     }
     g.bar(
         CHEST,
-        p.trim,
+        TRIM,
         v(-0.262, 0.211, 1.418),
         v(0.262, 0.211, 1.418),
         0.077,
@@ -731,10 +778,14 @@ fn satchel(g: &mut Group, p: &Paint) {
     for s in [-1., 1.] {
         g.bar(
             CHEST,
-            p.leather,
+            LEATHER,
             v(0.154 * s, 0.211, 1.418),
             v(0.193 * s, 0.211, 1.418),
             0.083,
         );
     }
+}
+
+pub fn same_paint(a: &[u32], b: &[u32]) -> bool {
+    a[..EXTRA] == b[..EXTRA]
 }

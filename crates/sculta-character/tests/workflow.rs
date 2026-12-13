@@ -119,3 +119,155 @@ fn character_agent_roundtrip() {
     assert_eq!(fs::read(&glb).unwrap(), bytes);
     fs::remove_dir_all(dir).unwrap();
 }
+
+fn lines(values: &[Value]) -> String {
+    values
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn edit_session_commits_only_successful_updates() {
+    let dir = std::env::temp_dir().join(format!("sculta-edit-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    let requests = [
+        json!({"action":"create","recipe":{"name":"Wren","detail":"low","coat":"#102030"}}),
+        json!({"recipe":{"hair":"bun","clips":["run"]},"glb":dir.join("hero.glb")}),
+        json!({"recipe":{"name":"invalid","extras":[{"bone":"Chest","code":"bad(","color":"#ffffff"}]}}),
+        json!({"recipe":{"name":"outside"},"glb":dir.join("../outside.glb")}),
+        json!({"recipe":{"height":0}}),
+        json!({"action":"inspect","pose":"run","phase":0.5}),
+        json!({"action":"close"}),
+        json!({"action":"inspect"}),
+    ];
+    let (ok, out) = run(&["session", "--root", root], &lines(&requests));
+    let res: Vec<_> = out.lines().map(json).collect();
+    assert_eq!(res.len(), requests.len(), "{out}");
+    assert!(!ok);
+    assert_eq!(res[0]["atlas"]["packing_passes"], 0);
+    assert_eq!(res[1]["name"], "Wren");
+    for i in [2, 3, 4, 7] {
+        assert_eq!(res[i]["ok"], false, "{out}");
+    }
+    assert_eq!(res[5]["recipe"]["coat"], "#102030");
+    assert_eq!(res[5]["recipe"]["hair"], "bun");
+    assert_eq!(res[5]["recipe"]["name"], "Wren");
+    assert_eq!(
+        res[5]["joint_positions"]["LeftHand"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(res[6]["ok"], true);
+    let fresh = sculta_character::Character::generate(
+        serde_json::from_value(res[5]["recipe"].clone()).unwrap(),
+    )
+    .unwrap();
+    assert!(fresh.glb() == fs::read(dir.join("hero.glb")).unwrap());
+    let mut calls:Vec<_>=requests.iter().enumerate().map(|(id,args)|json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"character_edit","arguments":args}})).collect();
+    calls.insert(2,json!({"jsonrpc":"2.0","id":100,"method":"tools/call","params":{"name":"character_build","arguments":{}}}));
+    let (ok, out) = run(&["--mcp", "--root", root], &lines(&calls));
+    assert!(ok);
+    let m: Vec<_> = out.lines().map(json).collect();
+    assert_eq!(m.len(), calls.len());
+    assert_eq!(m[1]["result"]["isError"], false, "{out}");
+    assert_eq!(
+        json(m[2]["result"]["content"][0]["text"].as_str().unwrap())["name"],
+        "Piper"
+    );
+    assert_eq!(
+        json(m[6]["result"]["content"][0]["text"].as_str().unwrap())["recipe"],
+        res[5]["recipe"]
+    );
+    for i in [3, 4, 5, 8] {
+        assert_eq!(m[i]["result"]["isError"], true);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn batch_preserves_input_order_and_rejects_aliases_before_writing() {
+    let dir = std::env::temp_dir().join(format!("sculta-variants-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("a.glb");
+    let mut batch = json!({"workers":2,"jobs":[
+       {"recipe":{"name":"First","detail":"high"},"glb":path},
+       {"recipe":{"name":"Second","detail":"low"},"glb":dir.join("alias/../a.glb")}
+    ]});
+    let args = ["batch", "--root", dir.to_str().unwrap()];
+    let (ok, out) = run(&args, &batch.to_string());
+    assert!(
+        !ok && json(&out)["error"].as_str().unwrap().contains("duplicate"),
+        "{out}"
+    );
+    assert!(!path.exists());
+    batch["jobs"][1]["glb"] = json!(dir.join("b.glb"));
+    let (ok, out) = run(&args, &batch.to_string());
+    assert!(ok, "{out}");
+    assert_eq!(json(&out)["results"][0]["name"], "First");
+    assert_eq!(json(&out)["results"][1]["name"], "Second");
+    let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"character_batch","arguments":batch}});
+    let (ok, out) = run(
+        &["--mcp", "--root", dir.to_str().unwrap()],
+        &request.to_string(),
+    );
+    assert!(ok && json(&out)["result"]["isError"] == false, "{out}");
+    for job in batch["jobs"].as_array().unwrap() {
+        let model = sculta_character::Character::generate(
+            serde_json::from_value(job["recipe"].clone()).unwrap(),
+        )
+        .unwrap();
+        assert!(fs::read(job["glb"].as_str().unwrap()).unwrap() == model.glb());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn draft_previews_follow_the_pose_without_changing_exports() {
+    let dir = std::env::temp_dir().join(format!("sculta-draft-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let posed = dir.join("posed.png");
+    let still = dir.join("still.png");
+    let model = dir.join("draft.glb");
+    let edits = [
+        json!({"action":"create","draft":true,"size":256,"preview":still}),
+        json!({"draft":true,"size":256,"preview":posed,"pose":"wave","phase":0.5,"glb":model}),
+    ];
+    let (ok, out) = run(
+        &["session", "--root", dir.to_str().unwrap()],
+        &lines(&edits),
+    );
+    assert!(ok, "{out}");
+    let fresh = sculta_character::Character::generate(Default::default()).unwrap();
+    assert!(fresh.glb() == fs::read(model).unwrap());
+    let bytes = fs::read(&posed).unwrap();
+    assert_ne!(bytes, fs::read(still).unwrap());
+    let (ok, out) = run(
+        &[
+            "build",
+            "--preview",
+            posed.to_str().unwrap(),
+            "--draft",
+            "--pose",
+            "wave",
+            "--phase",
+            "0.5",
+            "--size",
+            "256",
+        ],
+        "",
+    );
+    assert!(ok, "{out}");
+    assert!(bytes == fs::read(&posed).unwrap());
+    assert!(
+        bytes
+            != fresh
+                .preview(Some(sculta_character::Clip::Wave), 0.5, 256, "threequarter")
+                .unwrap()
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
