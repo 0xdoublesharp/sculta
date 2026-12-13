@@ -252,18 +252,19 @@ fn closest_pts_seg_seg(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> (Vec3, Vec3) {
     let a = d1.len_sq();
     let e = d2.len_sq();
     let f = d2.dot(r);
-    let (s, t) = if a <= 1e-14 && e <= 1e-14 {
+    let (s, t) = if a == 0.0 && e == 0.0 {
         (0.0, 0.0)
-    } else if a <= 1e-14 {
+    } else if a == 0.0 {
         (0.0, (f / e).clamp(0.0, 1.0))
     } else {
         let c = d1.dot(r);
-        if e <= 1e-14 {
+        if e == 0.0 {
             ((-c / a).clamp(0.0, 1.0), 0.0)
         } else {
             let b = d1.dot(d2);
             let denom = a * e - b * b;
-            let mut s = if denom.abs() > 1e-14 {
+            // The determinant scales with both squared edge lengths.
+            let mut s = if denom > f64::EPSILON * a * e {
                 ((b * f - c * e) / denom).clamp(0.0, 1.0)
             } else {
                 0.0
@@ -538,10 +539,12 @@ fn has_contained_component(mesh: &PolyMesh, other: &[FastTri], bounds: &Aabb) ->
 }
 
 /// Minimum surface distance with flush-contact vs. volumetric-intersection detection,
-/// consistent with `classify_pair_contact` (`lint`).
+/// consistent with `classify_contact` (`lint`).
 pub fn clearance(a: &PolyMesh, b: &PolyMesh) -> ClearanceReport {
-    let bba = a.aabb();
-    let bbb = b.aabb();
+    clearance_with_bounds(a, b, a.aabb(), b.aabb())
+}
+
+fn clearance_with_bounds(a: &PolyMesh, b: &PolyMesh, bba: Aabb, bbb: Aabb) -> ClearanceReport {
     let gap = [
         (bba.min.x - bbb.max.x).max(bbb.min.x - bba.max.x),
         (bba.min.y - bbb.max.y).max(bbb.min.y - bba.max.y),
@@ -557,38 +560,26 @@ pub fn clearance(a: &PolyMesh, b: &PolyMesh) -> ClearanceReport {
     let (d2, pa, pb) = closest_surfaces_with_bvh(&tris_a, &tris_b, bvh_b.as_ref(), &bbb);
     let scale = bba.size().len().max(bbb.size().len()).max(1e-12);
     let contact_eps = 1e-12 * scale;
-    let contact_eps2 = contact_eps * contact_eps;
-    let ov_x = bba.max.x.min(bbb.max.x) - bba.min.x.max(bbb.min.x);
-    let ov_y = bba.max.y.min(bbb.max.y) - bba.min.y.max(bbb.min.y);
-    let ov_z = bba.max.z.min(bbb.max.z) - bba.min.z.max(bbb.min.z);
-    let flush_eps = 1e-4 * scale;
-    let aabb_strictly_overlaps = ov_x > flush_eps && ov_y > flush_eps && ov_z > flush_eps;
-    let contained = d2.is_finite()
-        && aabb_strictly_overlaps
-        && (has_contained_component(a, &tris_b, &bbb) || has_contained_component(b, &tris_a, &bba));
-    let touching = d2 < contact_eps2;
-
-    let (intersecting, flush_contact) = if contained {
-        (true, false)
-    } else if !touching {
-        (false, false)
-    } else if !aabb_strictly_overlaps {
-        // AABBs overlap by <= 1e-4*scale along at least one axis: flush mating contact.
-        (false, true)
+    let touching = d2 < contact_eps * contact_eps;
+    let intersecting = if !touching {
+        // Winding at a vertex is reliable only for separated surfaces. A thin
+        // component can be entirely buried even when its bounds barely overlap.
+        d2.is_finite()
+            && bba.overlaps(&bbb, 0.0)
+            && (has_contained_component(a, &tris_b, &bbb) || has_contained_component(b, &tris_a, &bba))
+    } else if gap.iter().any(|&g| g >= -contact_eps) {
+        // A separating axis rules out volume overlap for a flush stack.
+        false
     } else {
         let bvh_b_ref = bvh_b.unwrap_or_else(|| SpatialBvh::build(&tris_b));
         let bvh_a = SpatialBvh::build(&tris_a);
-        if has_deep_penetration(&tris_a, &tris_b, &bvh_a, &bvh_b_ref, &bba, &bbb, scale) {
-            (true, false)
-        } else {
-            (false, true)
-        }
+        has_deep_penetration(&tris_a, &tris_b, &bvh_a, &bvh_b_ref, &bba, &bbb, scale)
     };
 
     ClearanceReport {
-        min_distance: if intersecting || flush_contact { 0.0 } else { d2.sqrt() },
+        min_distance: if intersecting || touching { 0.0 } else { d2.sqrt() },
         intersecting,
-        flush_contact,
+        flush_contact: touching && !intersecting,
         closest_a: pa.to_array(),
         closest_b: pb.to_array(),
         aabb_gap: gap,
@@ -624,12 +615,12 @@ pub struct PartContact {
     pub min_distance: f64,
 }
 
-/// Returns an inward-side witness point along an edge of `edges` if that edge strictly pierces
-/// the interior of `face` (rejecting coplanar or boundary-edge grazes such as a flush pin in a bore).
+/// Return a candidate on the inward side of a face pierced by an edge.
+/// The caller checks that the candidate is strictly inside the other solid.
 fn strict_piercing_witness(edges: &[Vec3; 3], face: &[Vec3; 3], eps: f64, nudge: f64) -> Option<Vec3> {
     let normal = (face[1] - face[0]).cross(face[2] - face[0]);
     let nlen = normal.len();
-    if nlen < 1e-14 {
+    if nlen == 0.0 || !nlen.is_finite() {
         return None;
     }
     let n_hat = normal * (1.0 / nlen);
@@ -641,17 +632,18 @@ fn strict_piercing_witness(edges: &[Vec3; 3], face: &[Vec3; 3], eps: f64, nudge:
             continue;
         }
         let p = edges[i].lerp(edges[j], a / (a - b));
-        let strictly_inside = (0..3).all(|k| {
+        // A triangulation seam is interior to the polygon. Include it here
+        // and let the solid-level distance check exclude real boundary grazes.
+        let on_face = (0..3).all(|k| {
             let e = face[(k + 1) % 3] - face[k];
-            let elen = e.len();
-            elen > 1e-14 && e.cross(p - face[k]).dot(n_hat) > eps * elen
+            e.cross(p - face[k]).dot(n_hat) >= -eps * e.len()
         });
-        if strictly_inside {
+        if on_face {
             // Step from `p` along the piercing segment into the inward (-n_hat) half-space of `face`.
             let inward_end = if a < 0.0 { edges[i] } else { edges[j] };
             let dir = inward_end - p;
             let dlen = dir.len();
-            if dlen > 1e-12 {
+            if dlen > 0.0 && dlen.is_finite() {
                 let step = nudge.min(0.5 * dlen);
                 return Some(p + dir * (step / dlen));
             }
@@ -669,8 +661,9 @@ fn has_deep_penetration(
     bbb: &Aabb,
     scale: f64,
 ) -> bool {
-    let eps = (1e-4 * scale).max(1e-9);
-    let nudge = (2e-4 * scale).max(1e-7);
+    // Keep the probe above roundoff but well below thin mating features.
+    let eps = 1e-10 * scale;
+    let nudge = 2.0 * eps;
     let min_clear_sq = (eps * 0.25) * (eps * 0.25);
     let is_strictly_inside = |p: Vec3, dst: &[FastTri], dst_bvh: &SpatialBvh, dst_bb: &Aabb| -> bool {
         if !dst_bb.overlaps(&Aabb { min: p, max: p }, 0.0) || !point_inside_tris(dst, p) {
@@ -712,7 +705,7 @@ fn has_deep_penetration(
             let c = (t.v[0] + t.v[1] + t.v[2]) * (1.0 / 3.0);
             let n = (t.v[1] - t.v[0]).cross(t.v[2] - t.v[0]);
             let nl = n.len();
-            if nl < 1e-14 {
+            if nl == 0.0 || !nl.is_finite() {
                 continue;
             }
             let p_in = c - n * (nudge / nl);
@@ -751,46 +744,15 @@ pub fn classify_contact(
         return (ContactKind::Disjoint, bb_d2.sqrt());
     }
 
-    // Build triangles and BVH once and reuse across clearance + deep-penetration checks
-    let tris_a = mesh_tris(a);
-    let tris_b = mesh_tris(b);
-    let bvh_b = if tris_b.len() > 24 && tris_a.len() > 8 {
-        Some(SpatialBvh::build(&tris_b))
-    } else {
-        None
-    };
-    let (d2, _, _) = closest_surfaces_with_bvh(&tris_a, &tris_b, bvh_b.as_ref(), &bbb);
-    let cscale = bba.size().len().max(bbb.size().len()).max(1e-12);
-    let contact_eps = (1e-5 * cscale).min(1e-5);
-    let intersecting = d2 < contact_eps * contact_eps
-        || (d2.is_finite()
-            && bba.overlaps(&bbb, 0.0)
-            && (has_contained_component(a, &tris_b, &bbb) || has_contained_component(b, &tris_a, &bba)));
-
-    if !intersecting {
-        let min_dist = d2.sqrt();
-        if min_dist > 0.0 && min_dist < grazing_max {
-            return (ContactKind::NearGap, min_dist);
-        }
-        return (ContactKind::Disjoint, min_dist);
-    }
-
-    // Disambiguate flush mating contact vs volumetric interpenetration:
-    // if AABBs overlap by <= 1e-4*scale along any axis, the parts only touch along a plane.
-    let ov_x = bba.max.x.min(bbb.max.x) - bba.min.x.max(bbb.min.x);
-    let ov_y = bba.max.y.min(bbb.max.y) - bba.min.y.max(bbb.min.y);
-    let ov_z = bba.max.z.min(bbb.max.z) - bba.min.z.max(bbb.min.z);
-    let flush_eps = 1e-4 * scale;
-    if ov_x <= flush_eps || ov_y <= flush_eps || ov_z <= flush_eps {
-        return (ContactKind::FlushContact, 0.0);
-    }
-
-    let bvh_b_ref = bvh_b.unwrap_or_else(|| SpatialBvh::build(&tris_b));
-    let bvh_a = SpatialBvh::build(&tris_a);
-    if has_deep_penetration(&tris_a, &tris_b, &bvh_a, &bvh_b_ref, &bba, &bbb, scale) {
+    let report = clearance_with_bounds(a, b, bba, bbb);
+    if report.intersecting {
         (ContactKind::Intersecting, 0.0)
-    } else {
+    } else if report.flush_contact {
         (ContactKind::FlushContact, 0.0)
+    } else if report.min_distance < grazing_max {
+        (ContactKind::NearGap, report.min_distance)
+    } else {
+        (ContactKind::Disjoint, report.min_distance)
     }
 }
 
@@ -808,6 +770,8 @@ pub fn section_z(mesh: &PolyMesh, z: f64) -> SectionReport {
     };
     let min_seg_len = (mesh_scale * 1e-9).max(f64::EPSILON * 1e3);
     let mut segs: Vec<((f64, f64), (f64, f64))> = Vec::new();
+    let mut perimeter = 0.0;
+    let mut min_len = f64::INFINITY;
     let mut min_x = f64::INFINITY;
     let mut min_y = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
@@ -839,6 +803,8 @@ pub fn section_z(mesh: &PolyMesh, z: f64) -> SectionReport {
             if k == 2 {
                 let len = (pts[1].0 - pts[0].0).hypot(pts[1].1 - pts[0].1);
                 if len > min_seg_len {
+                    perimeter += len;
+                    min_len = min_len.min(len);
                     // Orient segment so interior of solid is to the LEFT (CCW outer, CW hole)
                     let n = (v[1] - v[0]).cross(v[2] - v[0]);
                     let seg_dx = pts[1].0 - pts[0].0;
@@ -873,24 +839,25 @@ pub fn section_z(mesh: &PolyMesh, z: f64) -> SectionReport {
         };
     }
 
-    let mut area2 = 0.0f64;
-    let mut perimeter = 0.0f64;
-    for &(a, b) in &segs {
-        area2 += a.0 * b.1 - b.0 * a.1;
-        perimeter += (b.0 - a.0).hypot(b.1 - a.1);
-    }
-
     // Count connected closed loops via endpoint adjacency
     let diag = (max_x - min_x).hypot(max_y - min_y).max(mesh_scale);
-    let min_len = segs
-        .iter()
-        .map(|&(a, b)| (b.0 - a.0).hypot(b.1 - a.1))
-        .fold(f64::INFINITY, f64::min);
     let close_tol = (diag * 1e-5).min(min_len * 0.25).max(diag * 1e-9);
     let tol2 = close_tol * close_tol;
     let match_tol = (diag * 1e-4).max(close_tol * 4.0);
     let match_tol2 = match_tol * match_tol;
 
+    // Index segment starts in local coordinates so the BVH's f32 bounds
+    // remain selective even for a section far from the world origin.
+    let local = |(x, y): (f64, f64)| Vec3::new(x - min_x, y - min_y, 0.0);
+    let starts = Bvh4::build(
+        segs.len(),
+        |i| {
+            let p = local(segs[i].0);
+            Aabb { min: p, max: p }
+        },
+        |i| local(segs[i].0),
+    );
+    let mut area2 = 0.0f64;
     let mut used = vec![false; segs.len()];
     let mut loops = 0usize;
     for start in 0..segs.len() {
@@ -908,19 +875,30 @@ pub fn section_z(mesh: &PolyMesh, z: f64) -> SectionReport {
             }
             let mut next_idx = None;
             let mut best_d2 = match_tol2;
-            for j in 0..segs.len() {
-                if used[j] {
-                    continue;
+            let p = local(cur);
+            starts.traverse_closest(&Aabb { min: p, max: p }, &mut best_d2, true, |leaf, best| {
+                for &index in leaf {
+                    let j = index as usize;
+                    if used[j] {
+                        continue;
+                    }
+                    let (x, y) = segs[j].0;
+                    let d2 = (x - cur.0).powi(2) + (y - cur.1).powi(2);
+                    // Keep the original segment order for ties and the strict distance cutoff.
+                    if d2 < *best || (d2 == *best && next_idx.is_some_and(|i| j < i)) {
+                        *best = d2;
+                        next_idx = Some(j);
+                    }
                 }
-                let d2 = (segs[j].0 .0 - cur.0).powi(2) + (segs[j].0 .1 - cur.1).powi(2);
-                if d2 < best_d2 {
-                    best_d2 = d2;
-                    next_idx = Some(j);
-                }
-            }
+                false
+            });
             if let Some(ni) = next_idx {
                 used[ni] = true;
-                cur = segs[ni].1;
+                // Sum signed areas relative to each loop's first point. Its
+                // first edge contributes zero, and holes retain their sign.
+                let (a, b) = segs[ni];
+                area2 += (a.0 - origin.0) * (b.1 - origin.1) - (b.0 - origin.0) * (a.1 - origin.1);
+                cur = b;
                 steps += 1;
             } else {
                 break;

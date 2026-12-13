@@ -1,9 +1,118 @@
-use sculta_core::{math::Vec3, primitives::make_box, spatial::clearance, PolyMesh};
+use sculta_core::{
+    math::Vec3,
+    primitives::make_box,
+    spatial::{classify_contact, clearance, section_z, ContactKind},
+    PolyMesh,
+};
 
 fn bar(x: f64, y: f64, z: f64, at: Vec3) -> PolyMesh {
     let mut mesh = make_box(x, y, z, 0);
     mesh.translate(at);
     mesh
+}
+
+fn check_contact(a: &PolyMesh, b: &PolyMesh, expected: ContactKind) {
+    for (p, q) in [(a, b), (b, a)] {
+        let report = clearance(p, q);
+        assert_eq!(report.intersecting, expected == ContactKind::Intersecting, "{report:?}");
+        assert_eq!(report.flush_contact, expected == ContactKind::FlushContact, "{report:?}");
+        assert_eq!(report.min_distance, 0.0);
+        assert_eq!(classify_contact(p, q, 3e-4, None), (expected, 0.0));
+    }
+}
+
+#[test]
+fn thin_insert_inside_a_large_block_is_an_intersection() {
+    let block = make_box(300.0, 300.0, 40.0, 0);
+    let shim = make_box(1.0, 1.0, 0.035, 1);
+    check_contact(&block, &shim, ContactKind::Intersecting);
+}
+
+#[test]
+fn scaled_cube_overlap_and_contact_are_distinct() {
+    for side in [1.0, 1e-4, 5e-8] {
+        let a = make_box(side, side, side, 0);
+        let mut b = bar(side, side, side, Vec3::new(0.5, 0.5, -0.5) * side);
+        check_contact(&a, &b, ContactKind::Intersecting);
+        b.translate(Vec3::new(0.0, 0.0, -0.5 * side));
+        check_contact(&a, &b, ContactKind::FlushContact);
+    }
+}
+
+#[test]
+fn a_corner_overlap_on_triangulation_seams_is_detected() {
+    let mut a = make_box(2.0, 2.0, 2.0, 0);
+    a.rotate_deg(90.0, 0.0, 0.0);
+    let b = bar(2.0, 2.0, 2.0, Vec3::new(1.9, 1.9, 0.0));
+    check_contact(&a, &b, ContactKind::Intersecting);
+}
+
+#[test]
+fn scaled_crossing_edges_preserve_a_positive_gap() {
+    for side in [1.0, 1e-4, 5e-8] {
+        let w = 0.2 * side;
+        let gap = 1e-4 * side;
+        let a = make_box(side, w, w, 0);
+        let b = bar(w, side, w, Vec3::new(0.0, 0.0, w + gap));
+        for (p, q) in [(&a, &b), (&b, &a)] {
+            let distance = clearance(p, q).min_distance;
+            assert!((distance - gap).abs() < 1e-10 * side, "{distance} vs {gap}");
+            assert_eq!(classify_contact(p, q, 3e-4, None), (ContactKind::NearGap, distance));
+        }
+    }
+}
+
+#[test]
+fn a_thin_shim_can_sit_on_or_pierce_the_surface() {
+    for angle in [0.0, 30.0] {
+        let mut block = make_box(300.0, 300.0, 40.0, 0);
+        block.rotate_deg(0.0, angle, 0.0);
+        for (depth, expected) in [(0.0, ContactKind::FlushContact), (0.02, ContactKind::Intersecting)] {
+            let mut shim = bar(1.0, 1.0, 0.035, Vec3::new(0.0, 0.0, 20.0175 - depth));
+            shim.rotate_deg(0.0, angle, 0.0);
+            check_contact(&block, &shim, expected);
+        }
+        let mut lifted = bar(1.0, 1.0, 0.035, Vec3::new(0.0, 0.0, 20.0175 + 1e-6));
+        lifted.rotate_deg(0.0, angle, 0.0);
+        let (kind, distance) = classify_contact(&block, &lifted, 3e-4, None);
+        assert_eq!(kind, ContactKind::NearGap);
+        assert!((distance - 1e-6).abs() < 1e-10);
+        assert_eq!(clearance(&block, &lifted).min_distance, distance);
+    }
+}
+
+#[test]
+fn rotating_a_flush_joint_preserves_contact() {
+    for angle in [0.0, 30.0, 45.0] {
+        let mut a = make_box(10.0, 10.0, 2.0, 0);
+        let mut b = bar(4.0, 4.0, 2.0, Vec3::new(1.0, 0.0, -2.0));
+        a.rotate_deg(0.0, angle, 0.0);
+        b.rotate_deg(0.0, angle, 0.0);
+        check_contact(&a, &b, ContactKind::FlushContact);
+    }
+}
+
+#[test]
+fn section_area_is_independent_of_world_position() {
+    let cube = bar(1.0, 1.0, 1.0, Vec3::new(1e8, 1e8, 0.0));
+    let section = section_z(&cube, 0.0);
+    assert_eq!(section.loops, 1);
+    assert_eq!(section.perimeter, 4.0);
+    assert_eq!(section.area, 1.0);
+}
+
+#[test]
+fn section_preserves_many_independent_holes_and_outlines() {
+    let ring = sculta_core::primitives::make_pipe(1.0, 0.5, 2.0, 32, 0).expect("ring");
+    let array = sculta_core::ops::array_linear(&ring, 32, Vec3::new(3.0, 0.0, 0.0), false, 1)
+        .expect("ring array");
+    let half_angle = std::f64::consts::PI / 32.0;
+    let ring_area = 16.0 * (2.0 * half_angle).sin() * (1.0 - 0.5_f64.powi(2));
+    let ring_perimeter = 64.0 * half_angle.sin() * (1.0 + 0.5);
+    let actual = section_z(&array, 0.17);
+    assert_eq!(actual.loops, 64);
+    assert!((actual.area - 32.0 * ring_area).abs() < 1e-9);
+    assert!((actual.perimeter - 32.0 * ring_perimeter).abs() < 1e-9);
 }
 
 #[test]
