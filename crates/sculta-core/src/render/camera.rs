@@ -28,6 +28,10 @@ pub(super) struct Frame {
 
 impl Frame {
     pub fn new(camera: &Camera, mesh: &PolyMesh) -> Result<Self, String> {
+        Self::from_vertices(camera, &mesh.verts)
+    }
+
+    pub fn from_vertices(camera: &Camera, vertices: &[Vec3]) -> Result<Self, String> {
         if !(1..=2048).contains(&camera.width) || !(1..=2048).contains(&camera.height) {
             return Err("camera width and height must each be in 1..=2048".into());
         }
@@ -49,7 +53,7 @@ impl Frame {
         };
         let near = direction.len() * 1e-4;
         let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-        for &p in &mesh.verts {
+        for &p in vertices {
             let d = (p - eye).dot(axes.fwd).max(near);
             lo = lo.min(d);
             hi = hi.max(d);

@@ -15,6 +15,8 @@ use std::path::Path;
 
 mod blend;
 mod camera;
+mod draft;
+pub use draft::TrianglePreview;
 pub use camera::Camera;
 use camera::Frame;
 
@@ -1140,6 +1142,54 @@ pub fn render_camera_png_bytes(mesh: &PolyMesh, camera: &Camera) -> Result<Vec<u
         &[("", frame.axes, vp)], PreviewOptions::default(), Some(&frame))
 }
 
+fn project(
+    verts: &[Vec3],
+    proj_verts: &mut [[f32; 3]],
+    cam: &OrthoCam,
+    vp: &(i32, i32, i32, i32),
+    frame: Option<&Frame>,
+    hide_labels: bool,
+) -> (i32, i32, i32, i32) {
+    if let Some(frame) = frame {
+        for (dst, &p) in proj_verts.iter_mut().zip(verts) {
+            let [x, y, d] = frame.project(p);
+            *dst = [x as f32, y as f32, frame.buffer_depth(d) as f32];
+        }
+        *vp
+    } else {
+        let vpw = (vp.2 - vp.0) as f64;
+        let vph = (vp.3 - vp.1) as f64;
+        let (u_min, u_max, v_min, v_max, d_min, d_max) = project_view_bounds(verts, cam);
+        let u_mid = 0.5 * (u_min + u_max);
+        let v_mid = 0.5 * (v_min + v_max);
+        let u_span = (u_max - u_min).max(1e-4);
+        let v_span = (v_max - v_min).max(1e-4);
+        let d_span = (d_max - d_min).max(1e-4);
+        let inv_d_span = 1.0 / d_span;
+        let label_pad = if hide_labels { 0.0 } else { 22.0f64.min(vph * 0.12) };
+        let scale = (0.86 * vpw / u_span).min(0.86 * (vph - label_pad) / v_span);
+        let cx = vp.0 as f64 + 0.5 * vpw;
+        let cy = vp.1 as f64 + 0.5 * label_pad + 0.5 * vph;
+
+        for (dst, &p) in proj_verts.iter_mut().zip(verts) {
+            let sx = cx + (p.dot(cam.right) - u_mid) * scale;
+            let sy = cy - (p.dot(cam.up) - v_mid) * scale;
+            let sz = (p.dot(cam.fwd) - d_min) * inv_d_span;
+            *dst = [sx as f32, sy as f32, sz as f32];
+        }
+
+        // Tight screen bounds derived directly from projected extents (zero per-triangle overhead!)
+        let half_u = 0.5 * (u_max - u_min) * scale;
+        let half_v = 0.5 * (v_max - v_min) * scale;
+        (
+            ((cx - half_u).floor() as i32 - 2).max(vp.0),
+            ((cy - half_v).floor() as i32 - 2).max(vp.1),
+            ((cx + half_u).ceil() as i32 + 2).min(vp.2),
+            ((cy + half_v).ceil() as i32 + 2).min(vp.3),
+        )
+    }
+}
+
 fn render_framebuffer(
     mesh: &PolyMesh,
     width: usize,
@@ -1316,44 +1366,7 @@ fn render_framebuffer(
         }
 
         for (label, cam, vp) in views {
-            let ssao_vp = if let Some(frame) = frame {
-                for (dst, &p) in proj_verts.iter_mut().zip(&mesh.verts) {
-                    let [x, y, d] = frame.project(p);
-                    *dst = [x as f32, y as f32, frame.buffer_depth(d) as f32];
-                }
-                *vp
-            } else {
-                let vpw = (vp.2 - vp.0) as f64;
-                let vph = (vp.3 - vp.1) as f64;
-                let (u_min, u_max, v_min, v_max, d_min, d_max) = project_view_bounds(&mesh.verts, cam);
-                let u_mid = 0.5 * (u_min + u_max);
-                let v_mid = 0.5 * (v_min + v_max);
-                let u_span = (u_max - u_min).max(1e-4);
-                let v_span = (v_max - v_min).max(1e-4);
-                let d_span = (d_max - d_min).max(1e-4);
-                let inv_d_span = 1.0 / d_span;
-                let label_pad = if options.hide_labels { 0.0 } else { 22.0f64.min(vph * 0.12) };
-                let scale = (0.86 * vpw / u_span).min(0.86 * (vph - label_pad) / v_span);
-                let cx = vp.0 as f64 + 0.5 * vpw;
-                let cy = vp.1 as f64 + 0.5 * label_pad + 0.5 * vph;
-
-                for (dst, &p) in proj_verts.iter_mut().zip(&mesh.verts) {
-                    let sx = cx + (p.dot(cam.right) - u_mid) * scale;
-                    let sy = cy - (p.dot(cam.up) - v_mid) * scale;
-                    let sz = (p.dot(cam.fwd) - d_min) * inv_d_span;
-                    *dst = [sx as f32, sy as f32, sz as f32];
-                }
-
-                // Tight screen bounds derived directly from projected extents (zero per-triangle overhead!)
-                let half_u = 0.5 * (u_max - u_min) * scale;
-                let half_v = 0.5 * (v_max - v_min) * scale;
-                (
-                    ((cx - half_u).floor() as i32 - 2).max(vp.0),
-                    ((cy - half_v).floor() as i32 - 2).max(vp.1),
-                    ((cx + half_u).ceil() as i32 + 2).min(vp.2),
-                    ((cy + half_v).ceil() as i32 + 2).min(vp.3),
-                )
-            };
+            let ssao_vp = project(&mesh.verts, &mut proj_verts, cam, vp, frame, options.hide_labels);
             let key_dir = (cam.right * 0.45 + cam.up * 0.65 - cam.fwd * 0.62).normalized();
             let fill_dir = (-cam.right * 0.6 + cam.up * 0.3 - cam.fwd * 0.5).normalized();
 
@@ -1596,45 +1609,22 @@ pub fn render_view_png_with_options(
     options: PreviewOptions,
 ) -> Result<Vec<u8>, String> {
     let size = size.clamp(128, 2048);
-    let vp = (0, 0, size as i32, size as i32);
-    match view.to_ascii_lowercase().as_str() {
+    let view = view.to_ascii_lowercase();
+    match view.as_str() {
         "quad" | "all" => render_quad(mesh, size, options),
-        "front" | "f" => render_views_to_png(
-            mesh,
-            size,
-            &[("FRONT", OrthoCam::from_dir(Vec3::new(0.0, 1.0, 0.0), Vec3::Z), vp)],
-            options,
-        ),
-        "back" | "b" => render_views_to_png(
-            mesh,
-            size,
-            &[("BACK", OrthoCam::from_dir(Vec3::new(0.0, -1.0, 0.0), Vec3::Z), vp)],
-            options,
-        ),
-        "right" | "r" => render_views_to_png(
-            mesh,
-            size,
-            &[("RIGHT", OrthoCam::from_dir(Vec3::new(-1.0, 0.0, 0.0), Vec3::Z), vp)],
-            options,
-        ),
-        "left" | "l" => render_views_to_png(
-            mesh,
-            size,
-            &[("LEFT", OrthoCam::from_dir(Vec3::new(1.0, 0.0, 0.0), Vec3::Z), vp)],
-            options,
-        ),
-        "top" | "t" => render_views_to_png(
-            mesh,
-            size,
-            &[("TOP", OrthoCam::from_dir(Vec3::new(0.0, 0.0, -1.0), Vec3::Y), vp)],
-            options,
-        ),
-        "iso" | "hero" => render_views_to_png(
-            mesh,
-            size,
-            &[("ISO", OrthoCam::from_dir(Vec3::new(-1.0, 1.0, -0.78), Vec3::Z), vp)],
-            options,
-        ),
+        _ => render_views_to_png(mesh, size, &[single_view(&view, size)?], options),
+    }
+}
+
+fn single_view(view: &str, size: usize) -> Result<ViewSpec<'static>, String> {
+    let vp = (0, 0, size as i32, size as i32);
+    match view {
+        "front" | "f" => Ok(("FRONT", OrthoCam::from_dir(Vec3::new(0.0, 1.0, 0.0), Vec3::Z), vp)),
+        "back" | "b" => Ok(("BACK", OrthoCam::from_dir(Vec3::new(0.0, -1.0, 0.0), Vec3::Z), vp)),
+        "right" | "r" => Ok(("RIGHT", OrthoCam::from_dir(Vec3::new(-1.0, 0.0, 0.0), Vec3::Z), vp)),
+        "left" | "l" => Ok(("LEFT", OrthoCam::from_dir(Vec3::new(1.0, 0.0, 0.0), Vec3::Z), vp)),
+        "top" | "t" => Ok(("TOP", OrthoCam::from_dir(Vec3::new(0.0, 0.0, -1.0), Vec3::Y), vp)),
+        "iso" | "hero" => Ok(("ISO", OrthoCam::from_dir(Vec3::new(-1.0, 1.0, -0.78), Vec3::Z), vp)),
         other => Err(format!(
             "unknown render view '{other}' (expected quad|front|back|right|left|top|iso)"
         )),
@@ -1964,18 +1954,28 @@ impl BitWriter {
 
 /// Encode an owned, tightly packed RGB8 image (top row first) using the preview codec.
 pub fn encode_rgb_png(w: usize, h: usize, rgb: Vec<u8>) -> Result<Vec<u8>, String> {
-    if !(1..=4096).contains(&w) || !(1..=4096).contains(&h) || rgb.len() != w * h * 3 {
-        return Err("expected 1–4096 pixels per side and three bytes per pixel".into());
-    }
-    Ok(encode_png(&Framebuffer {
-        w, h, rgb, alpha: Vec::new(), zbuf: Vec::new(),
-    }))
+    encode_rgb_png_bands(w, h, 1, rgb)
 }
 
-/// Zero-dependency pure-Rust L1-streaming PNG encoder (2-row ring buffer = ~3 KB instead of 786 KB!).
-/// Combines PNG Sub-filter + RFC 1951 Fixed-Huffman LZ77/RLE + incremental Adler-32 in one L1-hot pass.
+/// Encode RGB8 bands, repeating each input row vertically `repeat` times.
+/// Useful for grid-aligned textures without allocating the expanded image.
+pub fn encode_rgb_png_bands(w: usize, rows: usize, repeat: usize, rgb: Vec<u8>) -> Result<Vec<u8>, String> {
+    let h = rows.saturating_mul(repeat);
+    if !(1..=4096).contains(&w) || !(1..=4096).contains(&h) || rgb.len() != w * rows * 3 {
+        return Err("expected 1–4096 pixels per side and three bytes per pixel".into());
+    }
+    Ok(encode_rows(&Framebuffer {
+        w, h: rows, rgb, alpha: Vec::new(), zbuf: Vec::new(),
+    }, repeat))
+}
+
 fn encode_png(fb: &Framebuffer) -> Vec<u8> {
-    let (w, h) = (fb.w as u32, fb.h as u32);
+    encode_rows(fb, 1)
+}
+
+/// Sub-filter, Fixed-Huffman LZ77/RLE and incremental Adler-32 with two scanline buffers.
+fn encode_rows(fb: &Framebuffer, repeat: usize) -> Vec<u8> {
+    let (w, h) = (fb.w as u32, (fb.h * repeat) as u32);
     let channels = if fb.alpha.is_empty() { 3 } else { 4 };
     let row_len = fb.w * channels;
     let stride = 1 + row_len;
@@ -1995,50 +1995,64 @@ fn encode_png(fb: &Framebuffer) -> Vec<u8> {
     let mut s1 = 1u32;
     let mut s2 = 0u32;
 
+    let (mut delta1, mut delta2) = (0u32, 0u32);
     for y in 0..(h as usize) {
-        // 1. Sub-filter scanline into L1-resident `cur_row`
-        cur_row[0] = 1u8;
-        let start = y * fb.w;
-        let rgb = &fb.rgb[start * 3..(start + fb.w) * 3];
-        if channels == 4 {
-            let mut left = [0; 4];
-            for (x, dst) in cur_row[1..].chunks_exact_mut(4).enumerate() {
-                let a = fb.alpha[start + x];
-                let i = 3 * x;
-                let pixel = if a == 0 { [0; 4] } else { [rgb[i], rgb[i + 1], rgb[i + 2], a] };
-                for i in 0..4 {
-                    dst[i] = pixel[i].wrapping_sub(left[i]);
-                }
-                left = pixel;
-            }
+        let repeated = y % repeat != 0;
+        if repeated {
+            // Identical Sub filters. Each input byte advances the second sum
+            // by an additional delta1 compared with its previous occurrence.
+            cur_row.copy_from_slice(&prev_row);
+            delta2 = (delta2 + stride as u32 * delta1) % ADLER_MOD;
+            s1 = (s1 + delta1) % ADLER_MOD;
+            s2 = (s2 + delta2) % ADLER_MOD;
         } else {
-            cur_row[1..4].copy_from_slice(&rgb[..3]);
-            for ((d, &cur), &left) in cur_row[4..].iter_mut().zip(&rgb[3..]).zip(rgb) {
-                *d = cur.wrapping_sub(left);
+            let initial = (s1, s2);
+            // 1. Sub-filter scanline into L1-resident `cur_row`
+            cur_row[0] = 1u8;
+            let start = (y / repeat) * fb.w;
+            let rgb = &fb.rgb[start * 3..(start + fb.w) * 3];
+            if channels == 4 {
+                let mut left = [0; 4];
+                for (x, dst) in cur_row[1..].chunks_exact_mut(4).enumerate() {
+                    let a = fb.alpha[start + x];
+                    let i = 3 * x;
+                    let pixel = if a == 0 { [0; 4] } else { [rgb[i], rgb[i + 1], rgb[i + 2], a] };
+                    for i in 0..4 {
+                        dst[i] = pixel[i].wrapping_sub(left[i]);
+                    }
+                    left = pixel;
+                }
+            } else {
+                cur_row[1..4].copy_from_slice(&rgb[..3]);
+                for ((d, &cur), &left) in cur_row[4..].iter_mut().zip(&rgb[3..]).zip(rgb) {
+                    *d = cur.wrapping_sub(left);
+                }
             }
-        }
 
-        // 2. Incremental 8x-unrolled Adler-32 directly from L1 cache
-        for chunk in cur_row.chunks(5552) {
-            let mut iter = chunk.chunks_exact(8);
-            for c in &mut iter {
-                let b0 = c[0] as u32;
-                let b1 = c[1] as u32;
-                let b2 = c[2] as u32;
-                let b3 = c[3] as u32;
-                let b4 = c[4] as u32;
-                let b5 = c[5] as u32;
-                let b6 = c[6] as u32;
-                let b7 = c[7] as u32;
-                s2 += s1 * 8 + b0 * 8 + b1 * 7 + b2 * 6 + b3 * 5 + b4 * 4 + b5 * 3 + b6 * 2 + b7;
-                s1 += b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7;
+            // 2. Incremental 8x-unrolled Adler-32 directly from L1 cache
+            for chunk in cur_row.chunks(5552) {
+                let mut iter = chunk.chunks_exact(8);
+                for c in &mut iter {
+                    let b0 = c[0] as u32;
+                    let b1 = c[1] as u32;
+                    let b2 = c[2] as u32;
+                    let b3 = c[3] as u32;
+                    let b4 = c[4] as u32;
+                    let b5 = c[5] as u32;
+                    let b6 = c[6] as u32;
+                    let b7 = c[7] as u32;
+                    s2 += s1 * 8 + b0 * 8 + b1 * 7 + b2 * 6 + b3 * 5 + b4 * 4 + b5 * 3 + b6 * 2 + b7;
+                    s1 += b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7;
+                }
+                for &b in iter.remainder() {
+                    s1 += b as u32;
+                    s2 += s1;
+                }
+                s1 %= ADLER_MOD;
+                s2 %= ADLER_MOD;
             }
-            for &b in iter.remainder() {
-                s1 += b as u32;
-                s2 += s1;
-            }
-            s1 %= ADLER_MOD;
-            s2 %= ADLER_MOD;
+            delta1 = (s1 + ADLER_MOD - initial.0) % ADLER_MOD;
+            delta2 = (s2 + ADLER_MOD - initial.1) % ADLER_MOD;
         }
 
         // 3. Deflate `cur_row` directly from L1 cache (RLE dist=1 + prev-scanline dist=stride)
@@ -2086,7 +2100,7 @@ fn encode_png(fb: &Framebuffer) -> Vec<u8> {
                     continue;
                 }
                 if has_prev && prev_row[i] == b0 && prev_row[i + 1] == b1 && prev_row[i + 2] == b2 {
-                    let mut l = 3usize;
+                    let mut l = if repeated { max_len } else { 3usize };
                     while l + 8 <= max_len {
                         let a = u64::from_ne_bytes(
                             cur_row[i + l..i + l + 8]
@@ -2500,4 +2514,20 @@ mod camera_tests {
         assert!(png.len() > 1500, "quad png too small ({} bytes)", png.len());
     }
 
+}
+
+#[cfg(test)]
+mod band_tests {
+    use super::*;
+
+    #[test]
+    fn band_encoding_matches_expanded_scanlines() {
+        for (w, repeat) in [(1, 8), (17, 3), (1024, 4), (4096, 9)] {
+            let pixels = (0..w * 7 * 3).map(|i| ((i * 71) ^ (i >> 3)) as u8).collect::<Vec<_>>();
+            let full = pixels.chunks_exact(w * 3).flat_map(|r| r.repeat(repeat)).collect();
+            assert!(encode_rgb_png_bands(w, 7, repeat, pixels).unwrap() == encode_rgb_png(w, 7 * repeat, full).unwrap());
+        }
+        assert!(encode_rgb_png_bands(1, 1, 0, vec![0; 3]).is_err());
+        assert!(encode_rgb_png_bands(1, usize::MAX, 2, vec![]).is_err());
+    }
 }
