@@ -2,7 +2,7 @@
 //! Rings cross joints so the same skin spans both sides of a bend.
 use crate::{
     geometry::{row as r, Bind, Group},
-    rig::{shape, Rig, CHEST, HEAD, HIPS, NAMES, NECK, SPINE},
+    rig::{shape, Morph, Rig, CHEST, HEAD, HIPS, NECK, SPINE},
     v, Character, Ears, Hair, Recipe,
 };
 
@@ -90,8 +90,8 @@ pub fn generate(
             if !group.tris.is_empty() {
                 for a in &mut group.vertices {
                     let pos = shape(a.p, recipe);
-                    a.blink = shape(a.p + a.blink, recipe) - pos;
-                    a.smile = shape(a.p + a.smile, recipe) - pos;
+                    a.delta[0] = shape(a.p + a.delta[0], recipe) - pos;
+                    a.delta[1] = shape(a.p + a.delta[1], recipe) - pos;
                     a.p = pos;
                 }
                 group.finish()?;
@@ -108,9 +108,14 @@ pub fn generate(
     })?;
     part("Head", old.ears == recipe.ears, &|g| head_shape(g, recipe))?;
     part("Expression", old.eye_scale == recipe.eye_scale, &|g| {
+        g.morph = Some(Morph::Face);
         features(g, recipe)
     })?;
-    part("Hair", old.hair == recipe.hair, &|g| locks(g, recipe))?;
+    part(
+        "Hair",
+        old.hair == recipe.hair && old.expressive == recipe.expressive,
+        &|g| locks(g, recipe),
+    )?;
     part("Jacket", true, &|g| {
         jacket(g);
         arm(g, 1., 6);
@@ -122,7 +127,9 @@ pub fn generate(
     })?;
     part(
         "Accessories",
-        old.scarf == recipe.scarf && old.goggles == recipe.goggles,
+        old.scarf == recipe.scarf
+            && old.goggles == recipe.goggles
+            && old.expressive == recipe.expressive,
         &|g| accessories(g, recipe),
     )?;
     if recipe.backpack {
@@ -130,20 +137,19 @@ pub fn generate(
     }
     for (i, extra) in recipe.extras.iter().enumerate() {
         let name = format!("{}_{}", extra.bone, i);
-        if old
-            .extras
-            .get(i)
-            .is_some_and(|e| e.bone == extra.bone && e.code == extra.code)
+        if (extra.bone != "back" || old.backpack == recipe.backpack)
+            && old
+                .extras
+                .get(i)
+                .is_some_and(|e| e.bone == extra.bone && e.code == extra.code)
         {
             if let Some(group) = previous.and_then(|m| m.groups.iter().find(|g| g.name == name)) {
                 groups.push(Arc::clone(group));
                 continue;
             }
         }
-        let bone = NAMES
-            .iter()
-            .position(|n| *n == extra.bone)
-            .ok_or("missing accessory joint")?;
+        let (bone, origin) =
+            crate::motion::anchor(&extra.bone, recipe, rig).ok_or("missing accessory joint")?;
         let mut scene = sculta_core::Scene::new();
         scene.allow_fs_import = false;
         scene.strict_manifold = true;
@@ -158,12 +164,7 @@ pub fn generate(
         let mut g = Group::new(&name, recipe.detail);
         let c = Dye(EXTRA + i, 1.);
         for &pt in &m.verts {
-            g.point(
-                pt + rig[bone].origin,
-                bone.into(),
-                c,
-                [pt.x as f32, pt.z as f32],
-            );
+            g.point(pt + origin, bone.into(), c, [pt.x as f32, pt.z as f32]);
         }
         for fi in 0..m.faces.len() {
             g.tris.extend(m.triangulate_face(fi));
@@ -325,8 +326,8 @@ fn features(g: &mut Group, o: &Recipe) {
         );
         for a in &mut g.vertices[first..] {
             a.p.y += (a.p.x - x) * s * 0.35;
-            a.blink.z = (1.693 - a.p.z) * 0.94;
-            a.blink.y = (-0.183 - a.p.y + (a.p.x - x) * s * 0.35) * 0.92;
+            a.delta[0].z = (1.693 - a.p.z) * 0.94;
+            a.delta[0].y = (-0.183 - a.p.y + (a.p.x - x) * s * 0.35) * 0.92;
         }
         g.line(
             HEAD,
@@ -348,7 +349,7 @@ fn features(g: &mut Group, o: &Recipe) {
     );
     for a in &mut g.vertices[first..] {
         let t = (a.p.x / 0.052).abs();
-        a.smile = v(0.2 * a.p.x, 0., 0.024 * t - 0.004);
+        a.delta[1] = v(0.2 * a.p.x, 0., 0.024 * t - 0.004);
     }
 }
 fn locks(g: &mut Group, o: &Recipe) {
@@ -393,6 +394,7 @@ fn locks(g: &mut Group, o: &Recipe) {
             );
         }
         if o.hair == Hair::Braids {
+            let first = g.vertices.len();
             for j in 0..6 {
                 let t = j as f64;
                 g.ball(
@@ -418,6 +420,10 @@ fn locks(g: &mut Group, o: &Recipe) {
                     (v(s * 0.221, -0.154, 1.173), 0.002),
                 ],
             );
+            if o.expressive {
+                g.morph = Some(Morph::Braids);
+                sway(&mut g.vertices[first..], 1.62, 1.17, 0.045);
+            }
         }
     }
     for (i, (x, z)) in [
@@ -687,11 +693,20 @@ fn boot(g: &mut Group, s: f64, b: usize) {
         a.bind = Bind::smooth(b + 1, b + 2, (-a.p.y - 0.085) / 0.09);
     }
 }
+// The fixed end stays attached. Both extremes bring the tip slightly
+// forward and up along the arc, away from the coat.
+fn sway(vertices: &mut [crate::geometry::Vertex], top: f64, end: f64, width: f64) {
+    for a in vertices {
+        let reach = ((top - a.p.z) / (top - end)).clamp(0., 1.);
+        a.delta = [-1., 1.].map(|s| v(s, -0.38, 0.11) * (reach * reach * width));
+    }
+}
 fn accessories(g: &mut Group, o: &Recipe) {
     if o.scarf {
         g.ring(NECK, tint(TRIM, 0.78), v(0., 0., 1.409), 0.179, 0.15, 0.058);
         g.ring(NECK, TRIM, v(0., 0., 1.455), 0.17, 0.155, 0.041);
         g.ball(CHEST, TRIM, v(0.123, -0.111, 1.412), 0.055, 0.051, 0.051);
+        let first = g.vertices.len();
         g.tube(
             CHEST,
             TRIM,
@@ -702,6 +717,10 @@ fn accessories(g: &mut Group, o: &Recipe) {
                 (v(0.099, -0.163, 1.191), 0.007),
             ],
         );
+        if o.expressive {
+            g.morph = Some(Morph::Scarf);
+            sway(&mut g.vertices[first..], 1.40, 1.19, 0.052);
+        }
         g.disc(CHEST, GOLD, v(0.122, -0.163, 1.413), 0.029, 0.011);
         g.disc(CHEST, IRIS, v(0.122, -0.174, 1.413), 0.016, 0.007);
     }

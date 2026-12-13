@@ -247,3 +247,162 @@ fn preview_cache_refreshes_after_pose_color_and_shape_edits() {
         assert!(session.model.atlas.tiles.is_empty());
     }
 }
+
+fn policy() -> crate::Check {
+    crate::Check {
+        role: crate::Role::PlayableCharacter,
+        max_triangles: None,
+        max_meshes: None,
+        repair: false,
+    }
+}
+
+#[test]
+fn v1_contract_matches_actual_keyframes_and_survives_cached_edits() {
+    use serde_json::{json, Value};
+    use std::sync::Arc;
+    let mut recipe = Recipe {
+        clips: Clip::ALL.to_vec(),
+        detail: Detail::Low,
+        ..Default::default()
+    };
+    let mut session = crate::Session::new(recipe.clone()).unwrap();
+    let mut original_legs = None;
+    for step in 0..5 {
+        match step {
+            1 => recipe.expressive = true,
+            2 => recipe.backpack = false,
+            3 => {
+                recipe.hair = Hair::Crop;
+                recipe.scarf = false;
+            }
+            4 => recipe.expressive = false,
+            _ => (),
+        }
+        session.update(recipe.clone()).unwrap();
+        let result = session.check(policy()).unwrap();
+        assert_eq!(result["issues"], json!([]));
+        assert_eq!(result["frames_checked"], 279);
+        let bytes = session.glb().unwrap();
+        let size = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        let doc: Value = serde_json::from_slice(&bytes[20..20 + size]).unwrap();
+        let rig = &doc["asset"]["extras"]["rig"];
+        assert_eq!(rig["version"], 1);
+        assert_eq!(rig["sockets"]["grip_right"]["bone"], "RightHand");
+        assert_eq!(rig["sockets"]["back"]["bone"], "Chest");
+        assert_eq!(rig["legs"]["left"], json!(&NAMES[10..14]));
+        assert_eq!(doc["animations"].as_array().unwrap().len(), 7);
+        assert_eq!(doc["skins"][0]["joints"].as_array().unwrap().len(), 22);
+        let morphs: Vec<_> = doc["meshes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["extras"].get("targetNames"))
+            .collect();
+        assert_eq!(morphs.len(), if step == 1 || step == 2 { 3 } else { 1 });
+        assert_eq!(*morphs[0], json!(["Blink", "Smile"]));
+        for a in doc["animations"].as_array().unwrap() {
+            let name = a["name"].as_str().unwrap();
+            assert_eq!(a["extras"], rig["clips"][name]);
+            assert_eq!(
+                a["extras"]["loop"],
+                matches!(name, "walk" | "run" | "wave" | "idle")
+            );
+            assert_eq!(a["extras"]["hold"], name == "death");
+            for channel in a["channels"].as_array().unwrap() {
+                if channel["target"]["path"] == "translation" {
+                    assert_eq!(channel["target"]["node"], 1);
+                }
+            }
+        }
+        let model = &session.model;
+        for c in [Clip::Walk, Clip::Run] {
+            let track = model.track(c);
+            for (side, name) in ["left", "right"].into_iter().enumerate() {
+                let intervals = track.metadata["contacts"][name].as_array().unwrap();
+                assert!(!intervals.is_empty());
+                for (i, p) in track.frames.iter().enumerate() {
+                    let phase = i as f64 / (track.frames.len() - 1) as f64;
+                    let on_floor = model.sole_heights(p)[side].abs() <= 0.01;
+                    assert_eq!(
+                        on_floor,
+                        intervals
+                            .iter()
+                            .any(|pair| pair[0].as_f64().unwrap() <= phase
+                                && phase <= pair[1].as_f64().unwrap())
+                    );
+                }
+            }
+        }
+        let legs = model.joint_positions(Some(Clip::Run), 0.22).unwrap()[10..14].to_vec();
+        assert_eq!(&legs, original_legs.get_or_insert(legs.clone()));
+        for frame in &model.track(Clip::Death).frames {
+            let world = frame.transforms(&model.rig);
+            let mut floor = f64::INFINITY;
+            for g in &model.groups {
+                for a in &g.vertices {
+                    floor = floor.min(a.posed(&world, frame.weights(g.morph)).z);
+                }
+            }
+            assert!(floor.abs() < 1e-8, "fall height {floor}");
+        }
+        assert_eq!(
+            session.glb().unwrap(),
+            Character::generate(recipe.clone()).unwrap().glb()
+        );
+    }
+    let cached = Arc::clone(&session.model.verification);
+    recipe.coat = "#000102".to_owned();
+    session.update(recipe.clone()).unwrap();
+    assert!(Arc::ptr_eq(&session.model.verification, &cached));
+    recipe.clips.pop();
+    session.update(recipe).unwrap();
+    assert!(!Arc::ptr_eq(&session.model.verification, &cached));
+    assert_eq!(session.check(policy()).unwrap()["ok"], false);
+}
+
+#[test]
+fn checks_reject_bad_bindings_misplaced_extras_and_invalid_joint_order() {
+    use std::sync::Arc;
+    let mut s = crate::Session::new(Recipe::default()).unwrap();
+    Arc::get_mut(&mut s.model.groups[0]).unwrap().vertices[0]
+        .bind
+        .2 = f64::NAN;
+    assert_eq!(
+        s.check(policy()).unwrap()["issues"][1]["code"],
+        "INVALID_SKIN"
+    );
+    let mut s = crate::Session::new(Recipe::default()).unwrap();
+    s.model.rig[10].parent = 500;
+    assert_eq!(
+        s.check(policy()).unwrap()["issues"][1]["code"],
+        "INVALID_JOINT"
+    );
+    let mut recipe = Recipe {
+        clips: vec![Clip::Idle],
+        ..Default::default()
+    };
+    recipe.extras.push(crate::Accessory {
+        bone: "back".into(),
+        code: "tag = box(0.02,0.02,0.02)".into(),
+        color: "#102030".into(),
+    });
+    let mut s = crate::Session::new(recipe.clone()).unwrap();
+    let back = |s: &crate::Session| s.model.groups.last().unwrap().vertices[0].p.y;
+    let with_pack = back(&s);
+    recipe.backpack = false;
+    s.update(recipe.clone()).unwrap();
+    assert!(back(&s) < with_pack - 0.1);
+    assert!(s.glb().unwrap() == Character::generate(recipe.clone()).unwrap().glb());
+    recipe.extras[0].bone = "grip_right".into();
+    recipe.extras[0].code += " | move(0,0,-2)";
+    s.update(recipe).unwrap();
+    let result = s
+        .check(crate::Check {
+            role: crate::Role::OutpostNpc,
+            ..policy()
+        })
+        .unwrap();
+    assert_eq!(result["issues"][0]["code"], "EXTRA_BELOW_FLOOR");
+    assert_eq!(result["issues"][0]["field"], "extras[0]");
+}

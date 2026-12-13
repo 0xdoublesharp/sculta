@@ -271,3 +271,157 @@ fn draft_previews_follow_the_pose_without_changing_exports() {
     );
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn guarded_exports_preserve_identity_and_do_not_write_failed_candidates() {
+    let dir = std::env::temp_dir().join(format!("sculta-guard-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let glb = dir.join("hero.glb");
+    let output = glb.to_str().unwrap();
+    let mut ranger = json(include_str!("../examples/ranger-playable.json"));
+    ranger["clips"] = json!(["idle", "walk", "run", "wave"]);
+    let input = ranger.to_string();
+    let (ok, out) = run(&["check", "-", "--role", "outpost_npc"], &input);
+    assert!(ok, "{out}");
+    assert_eq!(json(&out)["check"]["engine"], "untested");
+    fs::write(&glb, b"old").unwrap();
+    let (ok, out) = run(
+        &[
+            "check",
+            "-",
+            "--role",
+            "playable_character",
+            "--max-triangles",
+            "30000",
+            "--out",
+            output,
+        ],
+        &input,
+    );
+    assert!(!ok);
+    assert_eq!(fs::read(&glb).unwrap(), b"old");
+    let issues = json(&out);
+    assert_eq!(
+        issues["check"]["issues"][0]["missing"],
+        json!(["attack", "hit", "death"])
+    );
+    assert_eq!(issues["check"]["patch"]["detail"], "standard");
+    let (ok, out) = run(
+        &[
+            "repair",
+            "-",
+            "--role",
+            "playable_character",
+            "--max-triangles",
+            "30000",
+            "--out",
+            output,
+        ],
+        &input,
+    );
+    assert!(ok, "{out}");
+    let repaired = json(&out);
+    assert_eq!(repaired["check"]["applied"], issues["check"]["patch"]);
+    assert_eq!(repaired["recipe"]["extras"], ranger["extras"]);
+    assert_eq!(repaired["recipe"]["coat"], ranger["coat"]);
+    assert_eq!(repaired["recipe"]["detail"], "standard");
+    assert!(repaired["triangles"].as_u64().unwrap() <= 30000);
+    let fresh = sculta_character::Character::generate(
+        serde_json::from_value(repaired["recipe"].clone()).unwrap(),
+    )
+    .unwrap();
+    assert!(fs::read(&glb).unwrap() == fresh.glb());
+    let (ok, out) = run(
+        &["repair", "-", "--role", "playable_character"],
+        &repaired["recipe"].to_string(),
+    );
+    assert!(ok);
+    assert_eq!(json(&out)["check"]["applied"], json!({}));
+    let denied = json!({"role":"playable_character","max_triangles":10,"repair":true});
+    let jobs = json!({"workers":1,"jobs":[
+        {"recipe":ranger,"check":denied,"glb":glb},
+        {"recipe":{"name":"Other"},"check":{"role":"playable_character","repair":true}},
+    ]});
+    let (ok, out) = run(
+        &["batch", "--root", dir.to_str().unwrap()],
+        &jobs.to_string(),
+    );
+    assert!(!ok);
+    assert_eq!(json(&out)["results"][0]["ok"], false);
+    assert_eq!(json(&out)["results"][1]["ok"], true);
+    assert!(fs::read(&glb).unwrap() == fresh.glb());
+    let (ok, out) = run(
+        &["session", "--root", dir.to_str().unwrap()],
+        &lines(&[
+            json!({"action":"create","recipe":ranger}),
+            json!({"recipe":{"name":"Rejected"},"check":denied}),
+            json!({"action":"inspect","check":{"role":"playable_character","repair":true}}),
+            json!({"action":"inspect"}),
+        ]),
+    );
+    assert!(!ok);
+    let replies: Vec<_> = out.lines().map(json).collect();
+    assert_eq!(replies[1]["check"]["applied"], json!({}));
+    assert_eq!(replies[2]["ok"], false);
+    assert_eq!(replies[3]["recipe"]["name"], "Ranger");
+    assert_eq!(replies[3]["recipe"]["clips"], ranger["clips"]);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn agent_can_discover_check_repair_then_inspect_in_place() {
+    let mut messages = vec![json!({"jsonrpc":"2.0","method":"tools/list","id":0})];
+    for (name, args) in [
+        ("character_catalog", json!({})),
+        (
+            "character_edit",
+            json!({"action":"create","recipe":{"name":"Guide","clips":["wave"],"expressive":true}}),
+        ),
+        ("character_check", json!({"role":"playable_character"})),
+        (
+            "character_repair",
+            json!({"role":"playable_character","max_meshes":1}),
+        ),
+        (
+            "character_repair",
+            json!({"role":"outpost_npc","recipe":{"name":"Other","clips":[]}}),
+        ),
+        ("character_repair", json!({"role":"outpost_npc"})),
+        ("character_edit", json!({"action":"inspect"})),
+        (
+            "character_check",
+            json!({"role":"outpost_npc","action":"close"}),
+        ),
+        (
+            "character_repair",
+            json!({"role":"outpost_npc","glb":"../escape.glb"}),
+        ),
+    ] {
+        messages.push(json!({"jsonrpc":"2.0","method":"tools/call","id":messages.len(),"params":{"name":name,"arguments":args}}));
+    }
+    let (ok, out) = run(&["--mcp", "--root", "."], &lines(&messages));
+    assert!(ok);
+    let res: Vec<_> = out
+        .lines()
+        .map(json)
+        .map(|mut r| r["result"].take())
+        .collect();
+    let info = |i: usize| json(res[i]["content"][0]["text"].as_str().unwrap());
+    assert!(res[0]["tools"].as_array().unwrap().iter().any(
+        |t| t["name"] == "character_repair" && t["inputSchema"]["required"] == json!(["role"])
+    ));
+    assert_eq!(info(1)["motions"].as_array().unwrap().len(), 7);
+    assert_eq!(info(1)["roles"]["outpost_npc"], json!(["idle"]));
+    assert_eq!(info(3)["check"]["issues"][0]["code"], "MISSING_CLIPS");
+    for i in [3, 4, 8, 9] {
+        assert_eq!(res[i]["isError"], true);
+    }
+    assert_eq!(info(5)["recipe"]["name"], "Other");
+    assert_eq!(
+        info(6)["check"]["applied"],
+        json!({"clips":["wave","idle"]})
+    );
+    assert_eq!(info(7)["recipe"]["name"], "Guide");
+    assert_eq!(info(7)["recipe"]["expressive"], true);
+    assert_eq!(info(7)["recipe"]["clips"], json!(["wave", "idle"]));
+}

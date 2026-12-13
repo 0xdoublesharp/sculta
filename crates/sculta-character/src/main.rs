@@ -1,6 +1,6 @@
 use sculta_character::{
     workflow::{self, Request},
-    Recipe,
+    Check, Recipe,
 };
 use serde_json::json;
 use std::{
@@ -9,7 +9,7 @@ use std::{
     process::ExitCode,
 };
 
-const HELP:&str="sculta-character defaults | schema [session|batch] | --mcp [--root DIR] | session [--root DIR] | batch [--root DIR] | build [recipe.json|-] [--out hero.glb] [--viewer hero.html] [--atlas color.png] [--preview pose.png] [--draft] [--pose idle|walk|run|wave] [--phase 0..1] [--size 128..2048] [--view threequarter|portrait|front|back|left|right|top|iso|quad]";
+const HELP:&str="sculta-character defaults | catalog | schema [session|batch|check] | --mcp [--root DIR] | session [--root DIR] | batch [--root DIR] | build|check|repair [recipe.json|-] [--role outpost_npc|playable_character] [--max-triangles N] [--max-meshes N] [--out hero.glb] [--viewer hero.html] [--atlas color.png] [--preview pose.png] [--draft] [--pose idle|walk|run|wave|attack|hit|death] [--phase 0..1] [--size 128..2048] [--view threequarter|portrait|front|back|left|right|top|iso|quad]";
 fn run(args: &[String]) -> Result<bool, String> {
     let (command, rest) = args.split_first().ok_or(HELP)?;
     let result = match command.as_str() {
@@ -30,11 +30,16 @@ fn run(args: &[String]) -> Result<bool, String> {
         }
         "schema" if rest == ["session"] => workflow::edit_schema(),
         "schema" if rest == ["batch"] => workflow::batch_schema(),
+        "schema" if rest == ["check"] => workflow::check_schema(),
+        "catalog" if rest.is_empty() => workflow::catalog(),
         "defaults" if rest.is_empty() => json!(Recipe::default()),
         "schema" if rest.is_empty() => workflow::schema(),
         "--help" | "-h" => json!({"usage":HELP}),
-        "build" => {
+        "build" | "check" | "repair" => {
             let mut req = Request::default();
+            let mut role = None;
+            let mut max_triangles = None;
+            let mut max_meshes = None;
             let mut args = rest.iter().peekable();
             if args.peek().is_some_and(|s| !s.starts_with("--")) {
                 let file = args.next().ok_or(HELP)?;
@@ -57,6 +62,15 @@ fn run(args: &[String]) -> Result<bool, String> {
                     .next()
                     .ok_or_else(|| format!("expected value after {key}"))?;
                 match key.as_str() {
+                    "--role" => {
+                        role = Some(serde_json::from_value(json!(val)).map_err(|e| e.to_string())?)
+                    }
+                    "--max-triangles" => {
+                        max_triangles = Some(val.parse().map_err(|_| "expected a triangle count")?)
+                    }
+                    "--max-meshes" => {
+                        max_meshes = Some(val.parse().map_err(|_| "expected a mesh count")?)
+                    }
                     "--out" => req.glb = Some(val.clone()),
                     "--preview" => req.preview = Some(val.clone()),
                     "--atlas" => req.atlas = Some(val.clone()),
@@ -70,6 +84,18 @@ fn run(args: &[String]) -> Result<bool, String> {
                     "--size" => req.size = val.parse().map_err(|_| "size must be an integer")?,
                     _ => return Err(format!("unknown argument {key}")),
                 }
+            }
+            if command != "build"
+                || role.is_some()
+                || max_triangles.is_some()
+                || max_meshes.is_some()
+            {
+                req.check = Some(Check {
+                    role: role.ok_or("specify --role outpost_npc or --role playable_character")?,
+                    max_triangles,
+                    max_meshes,
+                    repair: command == "repair",
+                });
             }
             workflow::execute(req, &[])?.0
         }

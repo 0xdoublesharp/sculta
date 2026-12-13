@@ -123,7 +123,7 @@ async function start(){
   gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
   const img=new Image();img.src=$('texture').href;await img.decode();
   gl.texImage2D(gl.TEXTURE_2D,0,gl.SRGB8_ALPHA8,gl.RGBA,gl.UNSIGNED_BYTE,img);
-  const meshes=doc.meshes.map(mesh=>{
+  const meshes=doc.meshes.map((mesh,meshIndex)=>{
     const p=mesh.primitives[0],a=p.attributes,vao=gl.createVertexArray();
     gl.bindVertexArray(vao);
     [a.POSITION,a.NORMAL,a.TEXCOORD_0,a.JOINTS_0,a.WEIGHTS_0,a.COLOR_0,
@@ -139,14 +139,14 @@ async function start(){
     const index=data(p.indices);
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,index,gl.STATIC_DRAW);
     const base=doc.materials[p.material].pbrMetallicRoughness.baseColorFactor||[0,0,0,0];
-    return {vao,base,count:index.length};
+    return {vao,base,count:index.length,node:doc.nodes.findIndex(node=>node.mesh===meshIndex)};
   });
   const parent=joints.map((_,i)=>joints.findIndex(j=>j.children?.includes(i)));
   const inv=data(skin.inverseBindMatrices);
   const clips=(doc.animations||[]).map(a=>{
     const times=data(a.samplers[0].input);
     const tracks=a.channels.map(c=>({target:c.target,values:data(a.samplers[c.sampler].output)}));
-    return {name:a.name,duration:times.at(-1),frames:times.length-1,tracks};
+    return {name:a.name,loop:a.extras?.loop!==false,duration:times.at(-1),frames:times.length-1,tracks};
   });
   const rot=(q,[x,y,z])=>{
     const [a,b,c,d]=q,u=2*(b*z-c*y),v=2*(c*x-a*z),w=2*(a*y-b*x);
@@ -162,13 +162,13 @@ async function start(){
     const a=Math.cos(yaw),b=Math.sin(yaw),c=Math.cos(pitch),d=Math.sin(pitch);
     const camera=[a,-b*d,b*c,0,c,d,-b,-a*d,a*c];
     const q=joints.map(()=>[0,0,0,1]),pos=joints.map(j=>j.translation);
-    let face=[0,0];
+    const morphs=[];
     if(clip){
       const f=t*clip.frames,i=Math.min(Math.floor(f),clip.frames-1),r=f-i;
       for(const {target,values} of clip.tracks){
         const n=values.length/(clip.frames+1);
         const val=Array.from({length:n},(_,j)=>values[i*n+j]*(1-r)+values[(i+1)*n+j]*r);
-        if(target.path==='weights')face=val;
+        if(target.path==='weights')morphs[target.node]=val;
         else if(target.path==='translation')pos[target.node]=val;
         else {const length=Math.hypot(...val);q[target.node]=val.map(x=>x/length);}
       }
@@ -181,9 +181,10 @@ async function start(){
     }
     gl.viewport(0,0,W,H);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
     gl.uniform4fv(loc.rotation,rotations);gl.uniform3fv(loc.offset,offsets);
-    gl.uniform2fv(loc.face,face);gl.uniformMatrix3fv(loc.camera,false,camera);
+    gl.uniformMatrix3fv(loc.camera,false,camera);
     gl.uniform4f(loc.lens,k/aspect,k,-.5/h,center);
     for(const m of meshes){
+      gl.uniform2fv(loc.face,morphs[m.node]||[0,0]);
       gl.uniform4fv(loc.base,m.base);gl.bindVertexArray(m.vao);
       gl.drawElements(gl.TRIANGLES,m.count,gl.UNSIGNED_INT,0);
     }
@@ -217,7 +218,7 @@ async function start(){
   }
   $('clips').children[clips.length?1:0].click();
   if(matchMedia('(prefers-reduced-motion: reduce)').matches){playing=false;controls();}
-  $('play').onclick=()=>{playing=!playing;controls();};
+  $('play').onclick=()=>{if(!playing&&t===1)t=0;playing=!playing;controls();};
   $('scrub').oninput=e=>{t=e.target.valueAsNumber/1000;playing=false;controls();};
   $('bones').onclick=()=>{$('bones').setAttribute('aria-pressed',String(rig=!rig));dirty=true;};
   $('front').onclick=()=>{yaw=pitch=0;zoom=1;dirty=true;};
@@ -234,7 +235,11 @@ async function start(){
     canvas.height=overlay.height=Math.max(1,Math.round(canvas.clientHeight*ratio));dirty=true;
   }).observe(canvas);
   function frame(now){
-    if(playing)t=(t+Math.min(100,now-last)/1000/clip.duration)%1;
+    if(playing){
+      t+=Math.min(100,now-last)/1000/clip.duration;
+      if(clip.loop)t%=1;
+      else if(t>=1){t=1;playing=false;controls();}
+    }
     if(playing||dirty){draw();dirty=false;}
     last=now;requestAnimationFrame(frame);
   }

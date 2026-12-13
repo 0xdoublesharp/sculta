@@ -1,6 +1,6 @@
 use super::{
     anatomy::Ink,
-    rig::{Quat, COUNT},
+    rig::{Morph, Quat, COUNT},
     v, Detail, V,
 };
 use std::f64::consts::{PI, TAU};
@@ -25,18 +25,38 @@ pub struct Vertex {
     pub uv: [f32; 2],
     pub bind: Bind,
     pub color: Ink,
-    pub blink: V,
-    pub smile: V,
+    pub delta: [V; 2],
 }
 impl Vertex {
-    pub fn posed(&self, world: &[(Quat, V); COUNT], face: [f32; 2]) -> V {
-        let p = self.p + self.blink * f64::from(face[0]) + self.smile * f64::from(face[1]);
+    fn morphed(&self, weights: [f32; 2]) -> V {
+        if weights == [0.; 2] {
+            return self.p;
+        }
+        self.p + self.delta[0] * f64::from(weights[0]) + self.delta[1] * f64::from(weights[1])
+    }
+    pub fn posed(&self, world: &[(Quat, V); COUNT], weights: [f32; 2]) -> V {
+        let p = self.morphed(weights);
         let trans = |i: usize| world[i].0.rot(p) + world[i].1;
         trans(self.bind.0).lerp(trans(self.bind.1), self.bind.2)
     }
+    // Only the last row of each skin transform affects floor contact.
+    pub fn height(&self, rows: &[(V, f64); COUNT], weights: [f32; 2]) -> f64 {
+        let p = self.morphed(weights);
+        let height = |i: usize| rows[i].0.dot(p) + rows[i].1;
+        let a = height(self.bind.0);
+        if self.bind.2 == 0. {
+            return a;
+        }
+        a + (height(self.bind.1) - a) * self.bind.2
+    }
+}
+
+pub fn vertical_rows(world: &[(Quat, V); COUNT]) -> [(V, f64); COUNT] {
+    world.map(|(q, t)| (Quat(-q.0, q.1).rot(V::Z), t.z))
 }
 pub struct Group {
     pub name: String,
+    pub morph: Option<Morph>,
     pub vertices: Vec<Vertex>,
     pub tris: Vec<[usize; 3]>,
     pub charts: Vec<crate::atlas::Chart>,
@@ -48,6 +68,7 @@ impl Group {
     pub fn new(name: &str, d: Detail) -> Self {
         Self {
             name: name.into(),
+            morph: None,
             vertices: vec![],
             tris: vec![],
             charts: vec![],
@@ -90,8 +111,7 @@ impl Group {
             color,
             uv,
             n: V::ZERO,
-            smile: V::ZERO,
-            blink: V::ZERO,
+            delta: [V::ZERO; 2],
         });
     }
     // Each section is a centre and two radius vectors. The section frame's normal

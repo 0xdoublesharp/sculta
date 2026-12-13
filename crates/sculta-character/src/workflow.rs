@@ -1,5 +1,5 @@
 //! Shared one-shot, incremental and batch operations for CLI and MCP.
-use super::{atlas, Clip, Recipe, Session, NAMES};
+use super::{atlas, motion::SOCKETS, Check, Clip, Recipe, Role, Session, NAMES};
 use sculta_core::fs_roots::{canonical_path, check_inside_roots};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -14,6 +14,7 @@ use std::{
 #[serde(default, deny_unknown_fields)]
 pub struct Request {
     pub recipe: Recipe,
+    pub check: Option<Check>,
     pub glb: Option<String>,
     pub preview: Option<String>,
     pub viewer: Option<String>,
@@ -29,6 +30,7 @@ impl Default for Request {
     fn default() -> Self {
         Self {
             recipe: Recipe::default(),
+            check: None,
             glb: None,
             preview: None,
             viewer: None,
@@ -54,7 +56,19 @@ const VIEWS: [&str; 9] = [
     "quad",
 ];
 
+fn policy_schema() -> Value {
+    json!({"type":"object","required":["role"],"additionalProperties":false,"properties":{
+        "role":{"enum":[Role::OutpostNpc,Role::PlayableCharacter]},
+        "max_triangles":{"type":"integer","minimum":1},
+        "max_meshes":{"type":"integer","minimum":1},
+        "repair":{"type":"boolean","default":false,"description":"Add required clips and lower detail only to meet an explicit triangle limit."}
+    }})
+}
+
 pub fn schema() -> Value {
+    let anchors: Vec<_> = NAMES.into_iter().chain(SOCKETS).collect();
+    let mut poses = vec![Value::Null];
+    poses.extend(Clip::ALL.map(|c| json!(c)));
     let mut fields = json!({
     "name":{"type":"string","maxLength":64,"minLength":1},
     "height":{"type":"number","minimum":0.5,"maximum":3,"description":"Bare head height in metres"},
@@ -63,9 +77,10 @@ pub fn schema() -> Value {
     "eye_scale":{"type":"number","minimum":0.7,"maximum":1.2},
     "hair":{"enum":["crop","braids","bun","bald"]},"ears":{"enum":["elf","human"]},
     "goggles":{"type":"boolean"},"backpack":{"type":"boolean"},"scarf":{"type":"boolean"},
-    "detail":{"enum":["low","standard","high"]},"clips":{"type":"array","uniqueItems":true,"maxItems":4,"items":{"enum":["idle","walk","run","wave"]}},
+    "expressive":{"type":"boolean","description":"Add head turns, wrist follow-through, braid and scarf sway without changing the skeleton or leg cadence."},
+    "detail":{"enum":["low","standard","high"]},"clips":{"type":"array","uniqueItems":true,"maxItems":Clip::ALL.len(),"items":{"enum":Clip::ALL}},
     "extras":{"type":"array","maxItems":12,"items":{"type":"object","additionalProperties":false,"required":["bone","code","color"],"properties":{
-    "bone":{"enum":NAMES},"code":{"type":"string","maxLength":4096,"description":"Named Sculta-Pipe solids in metres relative to the joint. Z up, front -Y. No filesystem imports."},"color":{"type":"string","pattern":"^#[0-9a-fA-F]{6}$"}}}}
+    "bone":{"enum":anchors},"code":{"type":"string","maxLength":4096,"description":"Named Sculta-Pipe solids in metres relative to a joint or socket. Z up, front -Y. No filesystem imports."},"color":{"type":"string","pattern":"^#[0-9a-fA-F]{6}$"}}}}
     });
     for key in [
         "skin",
@@ -80,6 +95,7 @@ pub fn schema() -> Value {
     }
     json!({"type":"object","additionalProperties":false,"properties":{
      "recipe":{"type":"object","additionalProperties":false,"properties":fields},
+     "check":policy_schema(),
      "glb":{"type":"string","description":"Animated .glb output path"},
      "preview":{"type":"string","description":"Posed .png output path"},
      "viewer":{"type":"string","description":"Offline .html player output path"},
@@ -87,11 +103,14 @@ pub fn schema() -> Value {
      "draft":{"type":"boolean","description":"Fast PNG with skinned normals and no crease outlines. Does not change exports."},
      "image":{"type":"boolean","description":"Return inline PNG to inspect"},
      "size":{"type":"integer","minimum":128,"maximum":2048},
-     "view":{"enum":VIEWS},"pose":{"enum":[null,"idle","walk","run","wave"]},
+     "view":{"enum":VIEWS},"pose":{"enum":poses},
      "phase":{"type":"number","minimum":0,"maximum":1,"description":"Preview time as fraction of clip"}
     }})
 }
 fn validate(req: &Request, roots: &[PathBuf], paths: &mut BTreeSet<PathBuf>) -> Result<(), String> {
+    if let Some(policy) = req.check {
+        policy.validate()?;
+    }
     if !(128..=2048).contains(&req.size)
         || !(0.0..=1.0).contains(&req.phase)
         || !VIEWS.contains(&req.view.as_str())
@@ -131,6 +150,18 @@ pub fn execute(req: Request, roots: &[PathBuf]) -> Response {
 }
 
 fn outputs(session: &mut Session, req: &Request, roots: &[PathBuf]) -> Response {
+    let report = if let Some(policy) = req.check {
+        let report = session.check(policy)?;
+        if report["ok"] != true {
+            return Ok((
+                json!({"ok":false,"name":session.recipe().name,"check":report,"files":[]}),
+                None,
+            ));
+        }
+        Some(report)
+    } else {
+        None
+    };
     let png = if req.image || req.preview.is_some() {
         let render = if req.draft {
             Session::draft
@@ -172,10 +203,14 @@ fn outputs(session: &mut Session, req: &Request, roots: &[PathBuf]) -> Response 
     }
     let model = &session.model;
     let used = model.chart_sizes().map(|(w, h)| w * h).sum::<usize>();
-    let summary = json!({"ok":true,"name":model.recipe.name,"joints":NAMES.len(),"vertices":model.vertices(),"triangles":model.triangles(),
- "meshes":model.groups.iter().map(|g|&g.name).collect::<Vec<_>>(),"clips":model.recipe.clips,"morphs":["Blink","Smile"],
+    let mut summary = json!({"ok":true,"name":model.recipe.name,"joints":NAMES.len(),"vertices":model.vertices(),"triangles":model.triangles(),
+ "meshes":model.groups.iter().map(|g|&g.name).collect::<Vec<_>>(),"clips":model.recipe.clips,"morphs":model.groups.iter().filter_map(|g|g.morph).flat_map(|m|m.names()).collect::<Vec<_>>(),
  "atlas":{"size":atlas::SIZE,"charts":model.atlas.tiles.len(),"padded_pixels":used,"packing_passes":model.atlas.passes},
  "files":files});
+    if let Some(report) = report {
+        summary["check"] = report;
+        summary["recipe"] = json!(model.recipe);
+    }
     Ok((summary, if req.image { png } else { None }))
 }
 
@@ -221,12 +256,18 @@ impl Editor {
             obj.insert("recipe".into(), recipe);
         }
         let req: Request = serde_json::from_value(args).map_err(|e| e.to_string())?;
+        if action == "inspect" && req.check.is_some_and(|c| c.repair) {
+            return Err("inspect cannot repair the recipe".into());
+        }
         validate(&req, roots, &mut BTreeSet::new())?;
         let mut next = match current {
             Some(old) => old.revised(req.recipe.clone())?,
             None => Session::new(req.recipe.clone())?,
         };
         let (mut info, image) = outputs(&mut next, &req, roots)?;
+        if info["ok"] != true {
+            return Ok((info, image));
+        }
         if action == "inspect" {
             info["recipe"] = json!(next.recipe());
             let xyz = next.joint_positions(req.pose, req.phase)?;
@@ -256,6 +297,7 @@ pub fn stream(roots: &[PathBuf]) -> io::Result<bool> {
                 if let Some(png) = image {
                     info["image_png_base64"] = json!(base64_encode(&png));
                 }
+                ok &= info["ok"] == true;
                 info
             }
             Err(e) => {
@@ -272,6 +314,52 @@ pub fn stream(roots: &[PathBuf]) -> io::Result<bool> {
 mod batch;
 pub use batch::{batch, batch_schema};
 
+/// Explicit recipe means a separate candidate. Otherwise use the current edit.
+pub fn check_schema() -> Value {
+    let mut schema = schema();
+    let fields = schema["properties"]
+        .as_object_mut()
+        .expect("request fields");
+    fields.remove("check");
+    let mut policy = policy_schema();
+    let props = policy["properties"].as_object_mut().expect("policy fields");
+    props.remove("repair");
+    fields.append(props);
+    schema["required"] = json!(["role"]);
+    schema
+}
+
+pub fn catalog() -> Value {
+    let schema = schema();
+    let fields = &schema["properties"]["recipe"]["properties"];
+    json!({"roles":{"outpost_npc":Role::OutpostNpc.required(),"playable_character":Role::PlayableCharacter.required()},
+        "motions":Clip::ALL.map(|c| json!({"clip":c,"duration":c.duration(),"loop":c.loops(),"hold":c==Clip::Death})),
+        "sockets":SOCKETS,"bones":NAMES,"hair":fields["hair"]["enum"],"ears":fields["ears"]["enum"],
+        "detail":fields["detail"]["enum"],"optional_parts":["backpack","goggles","scarf"],"expressive":fields["expressive"]})
+}
+
+fn check_call(mut args: Value, roots: &[PathBuf], editor: &mut Editor, repair: bool) -> Response {
+    let obj = args.as_object_mut().ok_or("expected check arguments")?;
+    if obj.contains_key("check") || obj.contains_key("action") {
+        return Err("pass role and limits directly".into());
+    }
+    let mut policy = json!({"repair":repair});
+    for key in ["role", "max_triangles", "max_meshes"] {
+        if let Some(v) = obj.remove(key) {
+            policy[key] = v;
+        }
+    }
+    obj.insert("check".into(), policy);
+    if obj.contains_key("recipe") {
+        execute(
+            serde_json::from_value(args).map_err(|e| e.to_string())?,
+            roots,
+        )
+    } else {
+        editor.edit(args, roots)
+    }
+}
+
 fn call(params: &Value, roots: &[PathBuf], editor: &mut Editor) -> Response {
     let args = params.get("arguments").cloned().unwrap_or(json!({}));
     match params["name"].as_str() {
@@ -280,6 +368,9 @@ fn call(params: &Value, roots: &[PathBuf], editor: &mut Editor) -> Response {
             roots,
         ),
         Some("character_edit") => editor.edit(args, roots),
+        Some("character_catalog") if args == json!({}) => Ok((catalog(), None)),
+        Some("character_check") => check_call(args, roots, editor, false),
+        Some("character_repair") => check_call(args, roots, editor, true),
         Some("character_batch") => Ok((batch(args, roots)?, None)),
         Some("character_defaults") if args == json!({}) => {
             Ok((json!({"recipe":Recipe::default(),"bones":NAMES}), None))
@@ -309,7 +400,10 @@ fn rpc(msg: &Value, roots: &[PathBuf], editor: &mut Editor) -> Option<Value> {
         }
         "ping" => json!({}),
         "tools/list" => json!({"tools":[
-          {"name":"character_build","description":"Generate a skinned humanoid with a texture and looping clips. Pass a full or partial recipe each time. Set image=true for a posed PNG. Outputs are optional.","inputSchema":schema()},
+          {"name":"character_build","description":"Generate a skinned humanoid with a texture and motion clips. Pass a full or partial recipe each time. Set image=true for a posed PNG. Outputs are optional.","inputSchema":schema()},
+          {"name":"character_catalog","description":"List supported roles, motions, sockets and appearance options.","inputSchema":{"type":"object","additionalProperties":false,"properties":{}}},
+          {"name":"character_check","description":"Check a role and budgets against the open character or an independent recipe. Report issues and a proposed patch. Export only on local success. Engine playback is separate.","inputSchema":check_schema()},
+          {"name":"character_repair","description":"Add required clips and reduce detail to meet an explicit triangle limit. Commit to the open character only if all checks pass. Providing recipe works independently. Returns the exact recipe on success.","inputSchema":check_schema()},
           {"name":"character_edit","description":"One character per connection. Start with action=create. Update only changed recipe fields. Arrays replace. Inspect returns the full recipe and posed joints. Output and pose options apply once. Close frees the model.","inputSchema":edit_schema()},
           {"name":"character_batch","description":"Build independent recipes in parallel with distinct output paths. Results follow input order.","inputSchema":batch_schema()},
           {"name":"character_defaults","description":"Read editable recipe defaults and valid joint names.","inputSchema":{"type":"object","additionalProperties":false,"properties":{}}}

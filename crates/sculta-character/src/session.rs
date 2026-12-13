@@ -148,15 +148,18 @@ impl Session {
         let world = sample.transforms(&self.model.rig);
         let mut positions = Vec::with_capacity(data.colors.len());
         let mut normals = Vec::with_capacity(data.colors.len());
-        for a in self.model.groups.iter().flat_map(|g| &g.vertices) {
-            positions.push(a.posed(&world, sample.face));
-            let b = a.bind;
-            let n = world[b.0].0.rot(a.n);
-            normals.push(if b.2 == 0. || b.0 == b.1 {
-                n
-            } else {
-                n.lerp(world[b.1].0.rot(a.n), b.2).normalized()
-            });
+        for g in &self.model.groups {
+            let weights = sample.weights(g.morph);
+            for a in &g.vertices {
+                positions.push(a.posed(&world, weights));
+                let b = a.bind;
+                let n = world[b.0].0.rot(a.n);
+                normals.push(if b.2 == 0. || b.0 == b.1 {
+                    n
+                } else {
+                    n.lerp(world[b.1].0.rot(a.n), b.2).normalized()
+                });
+            }
         }
         let preview = sculta_core::render::TrianglePreview {
             positions: &positions,

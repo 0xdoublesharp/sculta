@@ -1,7 +1,7 @@
 //! Write final vertices, joints and animation tracks together. Passing the
 //! result back through the static Sculta exporter would lose its bindings.
 use super::{
-    rig::{COUNT, HIPS, NAMES},
+    rig::{Morph, COUNT, HIPS, NAMES},
     Character, V,
 };
 use serde_json::{json, Value};
@@ -13,7 +13,7 @@ struct Buffer {
     views: Vec<Value>,
     accessors: Vec<Value>,
 }
-fn yup(p: V) -> [f32; 3] {
+pub(crate) fn yup(p: V) -> [f32; 3] {
     [p.x as f32, p.z as f32, -p.y as f32]
 }
 impl Buffer {
@@ -78,18 +78,15 @@ impl Buffer {
         idx
     }
 }
-fn tracks(model: &Character, buf: &mut Buffer, expression: usize) -> Vec<Value> {
+fn tracks(model: &Character, buf: &mut Buffer, morphs: &[(usize, Morph)]) -> Vec<Value> {
     model
         .recipe
         .clips
         .iter()
         .map(|&clip| {
-            let n = (clip.duration() * 30.).round() as usize;
-            let frames = model.motion[clip as usize].get_or_init(|| {
-                (0..=n)
-                    .map(|i| model.pose(Some(clip), i as f64 / n as f64))
-                    .collect()
-            });
+            let track = model.track(clip);
+            let frames = &track.frames;
+            let n = frames.len() - 1;
             let time = buf.floats(
                 (0..=n).map(|i| [(i as f64 * clip.duration() / n as f64) as f32]),
                 true,
@@ -116,14 +113,22 @@ fn tracks(model: &Character, buf: &mut Buffer, expression: usize) -> Vec<Value> 
                     buf.floats(frames.iter().map(|p| p.rotation[i].gltf()), false),
                 );
             }
-            if frames.iter().any(|p| p.face != [0., 0.]) {
+            for &(node, morph) in morphs {
+                if frames.iter().all(|p| p.weights(Some(morph)) == [0., 0.]) {
+                    continue;
+                }
                 add(
-                    expression,
+                    node,
                     "weights",
-                    buf.floats(frames.iter().flat_map(|p| p.face.map(|x| [x])), false),
+                    buf.floats(
+                        frames
+                            .iter()
+                            .flat_map(|p| p.weights(Some(morph)).map(|x| [x])),
+                        false,
+                    ),
                 );
             }
-            json!({"name":clip,"channels":channels,"samplers":samplers})
+            json!({"name":clip,"channels":channels,"samplers":samplers,"extras":track.metadata})
         })
         .collect()
 }
@@ -137,7 +142,7 @@ pub(crate) struct Prepared {
     roots: Vec<usize>,
     meshes: Vec<Value>,
     materials: Vec<Value>,
-    expression: usize,
+    morphs: Vec<(usize, Morph)>,
     inverse: usize,
 }
 
@@ -167,7 +172,7 @@ impl Prepared {
         );
         let mut roots = vec![0];
         let mut meshes = vec![];
-        let mut expression = 0;
+        let mut morphs = Vec::new();
         let mut materials = vec![
             json!({"name":"Paint","pbrMetallicRoughness":{"baseColorTexture":{"index":0},"metallicFactor":0,"roughnessFactor":0.71}}),
         ];
@@ -237,13 +242,12 @@ impl Prepared {
                 attrs["TEXCOORD_0"] = json!(buf.floats(uv, false));
             }
             let mut mesh = json!({"name":g.name,"primitives":[{"indices":idx,"material":material,"attributes":attrs}]});
-            if g.name == "Expression" {
-                expression = nodes.len();
-                let blink = buf.floats(verts.iter().map(|a| yup(a.blink)), true);
-                let smile = buf.floats(verts.iter().map(|a| yup(a.smile)), true);
-                mesh["primitives"][0]["targets"] = json!([{"POSITION":blink},{"POSITION":smile}]);
+            if let Some(morph) = g.morph {
+                morphs.push((nodes.len(), morph));
+                mesh["primitives"][0]["targets"] = json!([0,1].map(|idx|
+                    json!({"POSITION":buf.floats(verts.iter().map(|a| yup(a.delta[idx])), true)})));
                 mesh["weights"] = json!([0, 0]);
-                mesh["extras"] = json!({"targetNames":["Blink","Smile"]});
+                mesh["extras"] = json!({"targetNames":morph.names()});
             }
             for i in first_view..buf.views.len() {
                 buf.views[i]["target"] = json!(if i == index_view { 34963 } else { 34962 });
@@ -261,7 +265,7 @@ impl Prepared {
             roots,
             meshes,
             materials,
-            expression,
+            morphs,
             inverse,
         }
     }
@@ -274,14 +278,14 @@ impl Prepared {
             roots,
             meshes,
             materials,
-            expression,
+            morphs,
             inverse,
         } = self;
         let mut buf = metadata.clone();
-        let animations = tracks(model, &mut buf, *expression);
+        let animations = tracks(model, &mut buf, morphs);
         let image = buf.view(&model.atlas.png);
         let mut doc = json!({
-        "asset":{"version":"2.0","generator":"sculta-character","extras":{"recipe":model.recipe}},
+        "asset":{"version":"2.0","generator":"sculta-character","extras":{"recipe":model.recipe,"rig":model.rig_info()}},
         "scene":0,"scenes":[{"name":model.recipe.name,"nodes":roots}],"nodes":nodes,"meshes":meshes,
         "skins":[{"name":"Humanoid","joints":(0..COUNT).collect::<Vec<_>>(),"skeleton":0,"inverseBindMatrices":inverse}],
         "materials":materials,"images":[{"bufferView":image,"mimeType":"image/png"}],"textures":[{"source":0,"sampler":0}],

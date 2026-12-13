@@ -21,7 +21,7 @@ Sculta replaces headless Blender's 3D mesh modeling, boolean, and studio-preview
 
 ## Features
 
-- **[Character generation](crates/sculta-character/README.md)** — Edit a rigged humanoid in a persistent local CLI or MCP session, inspect poses, and generate variants in parallel. Export skinned GLBs, four motion clips, textures and an offline viewer.
+- **[Character generation](crates/sculta-character/README.md)** — Edit rigged humanoids in a persistent CLI or MCP session, check game roles, repair missing clips and generate variants in parallel. Export skinned GLBs with up to seven clips, sockets, foot contact timing, textures and an offline viewer.
 - **[Fast UV packing](docs/fast-uv.md)** — Build with `--features fast-uv` to try `unwrap(fast=true)` for draft layouts using the Rust `bin-packing` library.
 - **Declarative `Sculta-Pipe` Language:** Chain primitives and ops cleanly (`box | bevel | shell | cut`) with semantic selectors (`vertical`, `top_rim`, `bottom_rim`, `outer_rim`, `top`, `sides`)—zero fragile integer vertex indices.
 - **Fast, Watertight Pure-Rust Kernel:** Double-precision polyhedral mesh kernel (watertight manifold polygons/triangles), BVH-localized booleans with automatic batch chunking & fallback for multi-hole patterns, Link-Condition coplanar mesh simplification, ring-preserving bevels, shell/solidify, crease-aware Catmull-Clark subsurf, `pipe`, `loft` (`segs` 8..128), helical `thread`, `sweep`, `text3d`, and `pattern_linear`/`pattern_radial`.

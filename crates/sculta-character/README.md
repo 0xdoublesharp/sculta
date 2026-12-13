@@ -1,6 +1,6 @@
 # Sculta Character
 
-Generate a skinned, stylized humanoid from a JSON recipe. The native CLI, Rust library and four MCP tools work offline after the first build. Keep one character open for small edits, build a fresh recipe in one call, or generate a batch of independent variants. Keep the recipe with your game source.
+Generate a skinned, stylized humanoid from a JSON recipe. The native CLI, Rust library and MCP tools work offline after the first build. Keep one character open for small edits, build a fresh recipe in one call, or generate a batch of independent variants. Keep the recipe with your game source.
 
 ## Build and preview
 
@@ -26,6 +26,38 @@ echo '{"name":"Ash","hair":"crop","ears":"human","goggles":false,"coat":"#31456d
 ```
 
 All options are optional. Omitted fields take the values from `defaults`. The command prints one JSON result. Invalid requests return a nonzero exit code. Run `schema` for the complete request format, including valid bones under `properties.recipe.properties.extras`. A CLI recipe contains only the fields inside `recipe`.
+
+## Check a character for a game role
+
+Run these commands from the workspace root. Piper starts with the four default clips. The second command adds three missing actions and uses the highest detail at or below the requested level that fits the example budget.
+
+```sh
+tool=target/release/sculta-character
+"$tool" catalog
+"$tool" check crates/sculta-character/examples/piper.json --role outpost_npc
+"$tool" repair crates/sculta-character/examples/piper.json --role playable_character \
+  --max-triangles 20000 --out piper-game.glb --viewer piper-game.html
+"$tool" check crates/sculta-character/examples/ranger-playable.json --role playable_character
+```
+
+* `outpost_npc` requires idle. `playable_character` requires idle, walk, run, attack, hit and death. Wave is optional. The four default clips stay unchanged. A missing required clip fails `check` with a nonzero exit code and a machine-readable `check.issues` list.
+* `check.patch` suggests a recipe update. `repair` can append required clips and reduce detail only for an explicit triangle budget. It preserves existing clips, parts, colors and proportions. It leaves the input file alone and returns the resulting `recipe` and `check.applied` on success. An impossible triangle limit or `--max-meshes` fails without removing parts.
+* Checks run before rendering or writing files. They cover the 22-joint hierarchy, bind pose, skin influences, finite motion, loop boundaries, sole heights, custom parts below the floor and the final held pose. Preview an offending part at the reported clip and phase. Fix script or input errors before requesting repair.
+* A local pass has `check.scope = generated_character` and `check.engine = untested`. Review clothing intersections and silhouette at game scale. Test foot sliding at the controller's actual speed. The checker accepts recipes and sessions, not arbitrary meshes.
+
+### Validate edits and batches
+
+Use `character_catalog` to discover options. Pass a full or partial `recipe` to `character_check` or `character_repair` for an independent candidate. Omit `recipe` to work on the active editor. Both accept a required `role`, optional `max_triangles`, `max_meshes` and the normal output options. Run `schema check` for their shared input shape.
+
+For a single call, include a `check` object in `character_edit`, `character_build` or each `character_batch` job. The equivalent CLI session accepts one object per line.
+
+```jsonl
+{"action":"create","recipe":{"name":"Guide","hair":"braids","expressive":true,"clips":["idle","wave"]}}
+{"check":{"role":"outpost_npc"},"pose":"wave","phase":0.45,"draft":true,"preview":"guide.png"}
+{"check":{"role":"playable_character","max_triangles":20000,"repair":true},"glb":"guide.glb","viewer":"guide.html"}
+```
+
+Failed checks leave the active recipe and output files unchanged. A batch evaluates jobs independently. `inspect` cannot apply repairs. The Rust API exposes the same policy through `Session::check`. Cached geometry and motion checks survive palette-only changes.
 
 ## Edit a character locally
 
@@ -77,9 +109,9 @@ A batch takes 1–64 jobs and uses up to eight workers, limited by available CPU
 
 Launch `target/release/sculta-character --mcp --root DIR` over stdio. Use an existing output directory and pass absolute output paths under it. Repeat `--root` to allow more directories. As with Sculta, omitting both roots and `SCULTA_MCP_ROOT` allows unrestricted output paths. Use trusted local recipes. Individual accessories can run geometry operations.
 
-1. Call `character_defaults` with `{}` for a full editable recipe and the ordered bone names. Start from [Piper](examples/piper.json) or [Rowan](examples/rowan.json).
+1. Call `character_defaults` with `{}` for editable defaults and ordered bone names. Start from [Piper](examples/piper.json), [Rowan](examples/rowan.json) or [Ranger with seven clips](examples/ranger-playable.json).
 2. Use `character_edit` for incremental changes. Use `character_build` for a single independent request. Request a small draft image to check the silhouette, then inspect the face and moving joints at a few phases.
-3. Add output paths for `glb`, `viewer`, `atlas` and/or `preview` when ready. The result includes mesh and triangle counts, clips, atlas packing passes and written files. Save the exact recipe. Rebuilding a file overwrites it.
+3. Run `character_check` for the role. Use `character_repair` for additive clip and budget fixes. Add output paths for `glb`, `viewer`, `atlas` or `preview` to the final call. Save the exact returned recipe. Rebuilding a file overwrites it.
 
 An inline inspection request looks like this.
 
@@ -97,6 +129,27 @@ Choose `low`, `standard` or `high` for mesh detail. Height is in metres to the b
 Rowan adds a small gold pin with Sculta-Pipe. Each `extras` entry has a bone, a color and a script that creates one or more named solids. Use metres relative to the joint in the bind pose, +Z up, front toward −Y. The combined part follows that bone rigidly and uses a solid material. Filesystem imports are disabled. A recipe can attach up to 12 parts.
 
 The GLB uses metres, +Y up and +Z forward. Import it directly into a skin-aware engine. The 22-joint hierarchy starts with Root → Hips → Spine → Chest → Neck → Head, with named left and right limbs. Arm, knee and foot transitions use blended weights. The Expression mesh has Blink and Smile morph targets. Idle, walk, run and wave are in-place loops. Move the game entity separately and tune its speed to the stride. Check clothing clearance and foot sliding with the game's animation controller.
+
+Set `"expressive": true` in a recipe for head turns, shoulder motion, wrist follow-through and secondary movement. Braids and scarf tips get separate left/right morph targets when present. This preserves bone names and leg timing. The optional attack and hit actions recover to standing. Death settles on the body and holds the last pose. Play wave once for a single greeting if the game calls for it.
+
+### Rig contract v1
+
+Read `asset.extras.rig` in the GLB or `check.rig` in a passing report. The recipe stays in `asset.extras.recipe`.
+
+* `legs.left` and `legs.right` list each bone chain from thigh to toes. `sockets.grip_left`, `grip_right` and `back` have a bone name, local translation in GLB metres and local XYZW quaternion. The back position adjusts for the backpack. Use the socket name instead of a joint in an extra's `bone` field to fit that part automatically. Sculta-Pipe offsets still use Z up.
+* `clips` is keyed by clip name. Each clip also carries its own `animation.extras` with duration in seconds, `loop`, `hold` and `in_place`. Read these flags in the importer. Walk and run include `contacts.left` and `contacts.right`. Each pair is the first and last normalized phase of consecutive samples with the lowest sole within 1 cm of the floor at 30 Hz. Intervals split at the loop seam. They measure vertical proximity only.
+
+### Optional Godot import test
+
+Use a Godot 4 executable and an absolute GLB path. Run from the repository root with `GODOT_BIN` set to the executable. The script uses the directory holding the test GLB as its working project.
+
+```sh
+model="$PWD/piper-game.glb"
+"$GODOT_BIN" --headless --path "$(dirname "$model")" \
+  --script "$PWD/crates/sculta-character/tests/godot_smoke.gd" -- "$model" playable_character
+```
+
+Require a final JSON line with `ok: true` and `scope: godot_cpu_skin`. The test imports the GLB, checks mesh bindings, samples skin positions from Godot bone transforms and weights, and inspects morph playback. Run the game's own rendered checks separately for controller blending, final appearance and foot planting.
 
 The built-in meshes share one embedded 1024² base-color texture. Each chart includes four pixels of bleed on each side. Padded area includes these borders. Painting the separate PNG requires reassigning the texture in the engine. Keep the same layout when painting. Changing a recipe can move the charts.
 

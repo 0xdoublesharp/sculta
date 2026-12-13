@@ -1,8 +1,11 @@
 //! A deterministic, opt-in humanoid asset generator for Sculta.
 mod anatomy;
 mod atlas;
+mod check;
+pub use check::{Check, Role};
 mod geometry;
 mod glb;
+mod motion;
 mod rig;
 mod session;
 pub use session::Session;
@@ -59,6 +62,8 @@ pub struct Recipe {
     pub goggles: bool,
     pub backpack: bool,
     pub scarf: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub expressive: bool,
     pub skin: String,
     pub hair_color: String,
     pub iris: String,
@@ -83,6 +88,7 @@ impl Default for Recipe {
             goggles: true,
             backpack: true,
             scarf: true,
+            expressive: false,
             skin: "#c78058".into(),
             hair_color: "#442333".into(),
             iris: "#2bb6a5".into(),
@@ -132,7 +138,9 @@ impl Recipe {
             return Err("at most 12 custom accessories".into());
         }
         for item in &self.extras {
-            if !NAMES.contains(&item.bone.as_str()) {
+            if !NAMES.contains(&item.bone.as_str())
+                && !motion::SOCKETS.contains(&item.bone.as_str())
+            {
                 return Err(format!("unknown bone '{}'", item.bone));
             }
             if item.code.chars().count() > 4096 {
@@ -170,7 +178,8 @@ pub struct Character {
     rig: Rig,
     groups: Vec<Arc<Group>>,
     palette: Vec<u32>,
-    motion: Arc<[OnceLock<Vec<Pose>>; 4]>,
+    motion: Arc<[OnceLock<motion::Track>; Clip::ALL.len()]>,
+    verification: Arc<OnceLock<check::Verification>>,
 }
 impl Character {
     pub fn generate(recipe: Recipe) -> Result<Self, String> {
@@ -190,8 +199,32 @@ impl Character {
         let rig = rig::skeleton(&recipe);
         let groups = anatomy::generate(&recipe, &rig, previous)?;
         let motion = previous
-            .filter(|p| recipe.same_shape(&p.recipe))
+            // The fall rests on the generated outfit, head and hair. Rigid
+            // custom extras never lift the body off the floor.
+            .filter(|p| {
+                recipe.same_shape(&p.recipe)
+                    && recipe.expressive == p.recipe.expressive
+                    && p.groups
+                        .iter()
+                        .filter(|g| !g.charts.is_empty())
+                        .map(Arc::as_ptr)
+                        .eq(groups
+                            .iter()
+                            .filter(|g| !g.charts.is_empty())
+                            .map(Arc::as_ptr))
+            })
             .map(|p| Arc::clone(&p.motion))
+            .unwrap_or_default();
+        let verification = previous
+            .filter(|old| {
+                recipe.clips == old.recipe.clips
+                    && Arc::ptr_eq(&motion, &old.motion)
+                    && groups
+                        .iter()
+                        .map(Arc::as_ptr)
+                        .eq(old.groups.iter().map(Arc::as_ptr))
+            })
+            .map(|old| Arc::clone(&old.verification))
             .unwrap_or_default();
         Ok(Self {
             recipe,
@@ -199,6 +232,7 @@ impl Character {
             rig,
             groups,
             motion,
+            verification,
             atlas: atlas::Atlas::default(),
         })
     }
@@ -232,15 +266,24 @@ impl Character {
     }
     fn pose(&self, clip: Option<Clip>, phase: f64) -> Pose {
         let mut pose = Pose::sample(clip, phase, self.recipe.height);
+        if self.recipe.expressive {
+            if let Some(c) = clip {
+                pose.follow_through(c, phase);
+            }
+        }
         if matches!(clip, Some(Clip::Walk | Clip::Run)) {
-            let world = pose.transforms(&self.rig);
+            let [l, r] = self.sole_heights(&pose);
+            pose.lift.z -= l.min(r);
+        } else if clip == Some(Clip::Death) {
+            let rows = &geometry::vertical_rows(&pose.transforms(&self.rig));
             let floor = self
                 .groups
                 .iter()
-                .filter(|g| g.name == "Boots")
-                .flat_map(|g| &g.vertices)
-                .filter(|a| a.p.z == 0.)
-                .map(|a| a.posed(&world, pose.face).z)
+                .filter(|g| !g.charts.is_empty())
+                .flat_map(|g| {
+                    let weights = pose.weights(g.morph);
+                    g.vertices.iter().map(move |a| a.height(rows, weights))
+                })
                 .fold(f64::INFINITY, f64::min);
             pose.lift.z -= floor;
         }
@@ -313,12 +356,12 @@ impl Character {
         let pose = self.pose(pose, phase);
         let world = pose.transforms(&self.rig);
         let mesh = cache.get_or_insert_with(|| self.topology());
-        for (out, a) in mesh
-            .verts
-            .iter_mut()
-            .zip(self.groups.iter().flat_map(|g| &g.vertices))
-        {
-            *out = a.posed(&world, pose.face);
+        let mut verts = mesh.verts.iter_mut();
+        for g in &self.groups {
+            let weights = pose.weights(g.morph);
+            for (a, out) in g.vertices.iter().zip(&mut verts) {
+                *out = a.posed(&world, weights);
+            }
         }
         match self.camera(size, view) {
             Some(camera) => render::render_camera_png_bytes(mesh, &camera),
