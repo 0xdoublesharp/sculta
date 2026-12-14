@@ -4,6 +4,10 @@ Sculta is a ~1.7 MB native (~0.8 MB WASM) pure-Rust headless 3D polyhedral model
 
 ---
 
+## Game props
+
+Use [`prop_batch`](crates/sculta-character/PROPS.md) on the optional `sculta-character` MCP server or send the same JSON to `sculta-character props --root DIR`. Inspect first without `glb`. Each named part uses local Z-up Pipe geometry. Place its pivot and sockets in parent-local Y-up metres. Use `placements` for repeated static assemblies, `motions` for independently animated parts. Keep the source recipe. Regenerate to the same paths to reuse matching builds.
+
 ## Rigged characters
 
 For [models and animation](crates/sculta-character/ANIMATION.md), use `character_asset` on a GLB, a Sculta-Pipe model or a recipe. Inspect first without `glb`. Fit a template or custom joints to static geometry, check `binding.weak_influences`, then author or retarget motion. Use `character_cutscene` for multiple actors, camera keys and timed events. Save the requests and use a distinct output path. Keep game-specific names, controllers and event handling in the consuming project.

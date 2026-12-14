@@ -9,7 +9,7 @@ fn word(buf: &[u8], i: usize) -> Result<usize> {
     let bytes = buf.get(i..i + 4).ok_or("truncated GLB")?;
     Ok(u32::from_le_bytes(bytes.try_into().expect("four bytes")) as usize)
 }
-fn chunk<'a>(buf: &'a [u8], offset: usize, kind: &[u8]) -> Result<&'a [u8]> {
+pub(super) fn chunk<'a>(buf: &'a [u8], offset: usize, kind: &[u8]) -> Result<&'a [u8]> {
     let size = word(buf, offset)?;
     if !size.is_multiple_of(4) || buf.get(offset + 4..offset + 8) != Some(kind) {
         return Err("invalid GLB chunk".into());

@@ -37,7 +37,7 @@ pub(super) fn events(events: &[Event], duration: f32) -> Result<()> {
     }
     Ok(())
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Motion {
     name: String,
@@ -48,7 +48,7 @@ pub(super) struct Motion {
     events: Vec<Event>,
     tracks: Vec<Track>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct Track {
     node: String,
@@ -246,8 +246,23 @@ impl Asset {
         }
         let mut channels = vec![];
         let mut samplers = vec![];
+        let rigged = self.doc["asset"]["extras"]["rig"]["clips"].is_object();
+        let mut in_place = true;
         let mut shared: Option<(Vec<f32>, usize)> = None;
         for ((node, path), track) in animation.channels {
+            // The v1 rig's hips can bob vertically. Treat translated roots
+            // and horizontal hip travel conservatively as actor motion.
+            if rigged && path == Path::Translation {
+                let name = self.nodes()[node]["name"].as_str();
+                if matches!(name, Some("Root" | "Hips")) {
+                    let rest = self.rest(node, path)?;
+                    in_place &= track.values.as_chunks::<3>().0.iter().all(|p| {
+                        (p[0] - rest[0]).abs() < 1e-5
+                            && (p[2] - rest[2]).abs() < 1e-5
+                            && (name == Some("Hips") || (p[1] - rest[1]).abs() < 1e-5)
+                    });
+                }
+            }
             let last = *track.times.last().ok_or("empty channel")?;
             if track.values.iter().any(|x| !x.is_finite())
                 || track.values.len() != track.width * track.times.len()
@@ -268,7 +283,9 @@ impl Asset {
             samplers.push(json!({"input":input,"output":output,"interpolation":if track.step{"STEP"}else{"LINEAR"}}));
         }
         let mut meta = json!({"duration":animation.duration,"loop":animation.looping,"events":animation.events});
-        if self.doc["asset"]["extras"]["rig"]["clips"].is_object() {
+        if rigged {
+            meta["in_place"] = json!(in_place);
+            meta["hold"] = json!(false);
             self.doc["asset"]["extras"]["rig"]["clips"][name] = meta.clone();
         }
         self.push(

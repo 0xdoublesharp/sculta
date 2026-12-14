@@ -21,6 +21,7 @@ Sculta replaces headless Blender's 3D mesh modeling, boolean, and studio-preview
 
 ## Features
 
+- **[Game props](crates/sculta-character/PROPS.md)** — Prebuild interactive GLBs with local pivots, shared meshes, attachment points, collision shapes, clips and lower-detail variants. Reuse unchanged outputs from CLI and MCP.
 - **[Rigs, motion and cutscenes](crates/sculta-character/ANIMATION.md)** — Fit skeletons to static models, animate joints and facial expressions, transfer motion between rigs and bake multiple actors with a camera into a portable GLB. Available via the optional character CLI and MCP server.
 - **[Character generation](crates/sculta-character/README.md)** — Edit rigged humanoids in a persistent CLI or MCP session, check game roles, repair missing clips and generate variants in parallel. Export skinned GLBs with up to seven clips, sockets, foot contact timing, textures and an offline viewer.
 - **[Fast UV packing](docs/fast-uv.md)** — Build with `--features fast-uv` to try `unwrap(fast=true)` for draft layouts using the Rust `bin-packing` library.

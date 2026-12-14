@@ -62,6 +62,27 @@ fn clip_edit_preserves_texture_skin_and_binary_prefix() {
         r.doc["asset"]["extras"]["rig"]["clips"]["wink"]["loop"],
         false
     );
+    assert_eq!(
+        r.doc["asset"]["extras"]["rig"]["clips"]["wink"]["in_place"],
+        true
+    );
+    assert_eq!(
+        r.doc["asset"]["extras"]["rig"]["clips"]["run"],
+        doc["asset"]["extras"]["rig"]["clips"]["run"]
+    );
+    let mut moved = r;
+    motion::author(
+        &mut moved,
+        decode(json!({"name":"travel","duration":1,"tracks":[
+            {"path":"translation","node":"Root","keys":[[0,0,0,0],[1,0,0,2]]}
+        ]}))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        moved.doc["asset"]["extras"]["rig"]["clips"]["travel"]["in_place"],
+        false
+    );
 }
 
 #[test]

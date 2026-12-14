@@ -2,10 +2,12 @@
 mod binding;
 mod container;
 mod motion;
+mod props;
+pub use props::prop_batch;
 mod schema;
 mod sequence;
 use glam::{Quat, Vec3};
-pub use schema::{asset_schema, sequence_schema};
+pub use schema::{asset_schema, prop_schema, sequence_schema};
 use sculta_core::fs_roots::{canonical_path, check_inside_roots};
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
@@ -86,6 +88,42 @@ struct Request {
     retarget: Vec<motion::Transfer>,
     glb: Option<String>,
 }
+fn pipe_scene(pipe: &str) -> Result<sculta_core::Scene> {
+    if pipe.len() > 65536 {
+        return Err("pipe source exceeds 64 KiB".into());
+    }
+    let mut scene = sculta_core::Scene::new();
+    scene.allow_fs_import = false;
+    scene.strict_manifold = true;
+    let result = sculta_lang::eval_script(&mut scene, sculta_lang::Dialect::Pipe, pipe)?;
+    if result.boolean_approximate {
+        return Err("expected exact geometry".into());
+    }
+    Ok(scene)
+}
+
+fn atomic_write(roots: &[PathBuf], path: &str, bytes: &[u8]) -> Result<()> {
+    check_inside_roots(roots, path, "asset output")?;
+    let p = Path::new(path);
+    if let Some(dir) = p.parent().filter(|s| !s.as_os_str().is_empty()) {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    check_inside_roots(roots, path, "asset output")?;
+    // Atomic replacement also protects an input with hard-linked aliases.
+    let tmp = p.with_extension(format!(
+        "{}.{}.part",
+        p.extension().and_then(|s| s.to_str()).unwrap_or("asset"),
+        std::process::id()
+    ));
+    let mut file = fs::File::create_new(&tmp).map_err(|e| e.to_string())?;
+    use std::io::Write;
+    if let Err(e) = file.write_all(bytes).and_then(|_| fs::rename(&tmp, p)) {
+        let _ = fs::remove_file(tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+
 struct Context<'a> {
     roots: &'a [PathBuf],
     inputs: BTreeSet<PathBuf>,
@@ -108,17 +146,7 @@ impl Context<'_> {
             }
             Source::Generated { recipe } => crate::Character::generate(*recipe)?.glb(),
             Source::Pipe { pipe } => {
-                if pipe.len() > 65536 {
-                    return Err("pipe source exceeds 64 KiB".into());
-                }
-                let mut scene = sculta_core::Scene::new();
-                scene.allow_fs_import = false;
-                scene.strict_manifold = true;
-                let result =
-                    sculta_lang::eval_script(&mut scene, sculta_lang::Dialect::Pipe, &pipe)?;
-                if result.boolean_approximate {
-                    return Err("expected exact geometry".into());
-                }
+                let scene = pipe_scene(&pipe)?;
                 let mesh = scene.merged_scene_mesh().map_err(|e| e.to_string())?;
                 sculta_core::export::write_glb_bytes(&mesh, true)?
             }
@@ -136,18 +164,7 @@ impl Context<'_> {
                 return Err("expected a distinct .glb output path".into());
             }
             let bytes = model.encode()?;
-            if let Some(dir) = p.parent().filter(|s| !s.as_os_str().is_empty()) {
-                fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-            }
-            check_inside_roots(self.roots, &path, "GLB output")?;
-            // Atomic replacement also protects an input with hard-linked aliases.
-            let tmp = p.with_extension(format!("glb.{}.part", std::process::id()));
-            let mut file = fs::File::create_new(&tmp).map_err(|e| e.to_string())?;
-            use std::io::Write;
-            if let Err(e) = file.write_all(&bytes).and_then(|_| fs::rename(&tmp, p)) {
-                let _ = fs::remove_file(tmp);
-                return Err(e.to_string());
-            }
+            atomic_write(self.roots, &path, &bytes)?;
             report["file"] = json!({"path":path,"bytes":bytes.len()});
         }
         Ok(report)

@@ -508,3 +508,93 @@ fn asset_and_cutscene_roundtrip_across_cli_and_mcp() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn prop_imports_preserve_hierarchy_instances_and_outputs_across_rebuilds() {
+    let dir = std::env::temp_dir().join(format!("sculta-props-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("Wheel.glb");
+    let access = ["props", "--root", dir.to_str().unwrap()];
+    let code = "rim = cyl(0.5,0.1,segs=24) | mat(\"brass\",color=(0.8,0.5,0.1))";
+    let job = json!({"name":"Wheel","glb":file,"parts":[
+        {"name":"front","pipe":code,"collision":"cylinder"},
+        {"name":"back","pipe":code,"parent":"front","pivot":[0,0,2]}],
+        "sockets":[{"name":"hub","parent":"back","position":[0,0.2,0]}],"lod_ratio":0.5,
+        "placements":[{"name":"west","position":[-2,0,0]},{"name":"east","position":[2,0,0],"rotation":[0,90,0]}]});
+    let batch = json!({"jobs":[job]});
+    let gen = |args: &Value| {
+        let (ok, out) = run(&access, &args.to_string());
+        assert!(ok, "{out}");
+        json(&out)["jobs"][0].clone()
+    };
+    let first = gen(&batch);
+    assert_eq!(first["cached"], false);
+    let stats = &first["files"][0];
+    assert_eq!(stats["meshes"], 1);
+    assert_eq!(stats["nodes"], 8);
+    assert_eq!(
+        stats["placed_triangles"].as_u64(),
+        Some(4 * stats["stored_triangles"].as_u64().unwrap())
+    );
+    assert!(
+        first["files"][1]["stored_triangles"].as_u64().unwrap()
+            < stats["stored_triangles"].as_u64().unwrap()
+    );
+    let bytes = fs::read(&file).unwrap();
+    let end = 20 + u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    let doc: Value = serde_json::from_slice(&bytes[20..end]).unwrap();
+    let nodes = &doc["nodes"];
+    assert_eq!(nodes[0]["children"], json!([1]));
+    assert_eq!(nodes[2]["children"], json!([3]));
+    assert_eq!(nodes[3]["name"], "west__hub");
+    assert_eq!(nodes[2]["mesh"], nodes[5]["mesh"]);
+    assert_eq!(nodes[2]["translation"], json!([0.0, 0.0, 2.0]));
+    assert_eq!(doc["asset"]["extras"]["prop"]["key"], first["prop"]["key"]);
+    let stamp = fs::metadata(&file).unwrap().modified().unwrap();
+    assert_eq!(gen(&batch)["cached"], true);
+    assert_eq!(stamp, fs::metadata(&file).unwrap().modified().unwrap());
+    let sidecar = file.with_extension("prop.json");
+    let mut stale = json(&fs::read_to_string(&sidecar).unwrap());
+    stale["prop"]["sockets"][0]["name"] = json!("wrong");
+    fs::write(&sidecar, stale.to_string()).unwrap();
+    let repaired = gen(&batch);
+    assert_eq!(repaired["cached"], false);
+    assert_eq!(repaired["prop"]["sockets"][0]["name"], "hub");
+    let low = file.with_extension("lod1.glb");
+    let mut broken = fs::read(&low).unwrap();
+    broken[0] ^= 1;
+    fs::write(&low, broken).unwrap();
+    assert_eq!(gen(&batch)["cached"], false);
+    assert_eq!(fs::read(&low).unwrap()[0], b'g');
+    assert_eq!(gen(&batch)["cached"], true);
+    let mut changed = batch.clone();
+    changed["jobs"][0]["parts"][1]["pivot"] = json!([0, 0, 1]);
+    let second = gen(&changed);
+    assert_eq!(second["cached"], false);
+    assert_ne!(first["prop"]["key"], second["prop"]["key"]);
+    let rpc = json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"prop_batch","arguments":batch}});
+    let (ok, result) = run(&["--mcp", "--root", dir.to_str().unwrap()], &lines(&[rpc]));
+    assert!(
+        ok && json(&result)["result"]["isError"] == false,
+        "{result}"
+    );
+    assert_eq!(bytes, fs::read(&file).unwrap());
+    for (field, value) in [
+        ("/jobs/0/parts/1/parent", json!("late")),
+        ("/jobs/0/parts/0/pipe", json!("p = load(\"file.glb\")")),
+        ("/jobs/0/placements/1/name", json!("west")),
+        ("/jobs/0/sockets/0/name", json!("west__rim")),
+        ("/jobs/0/parts/0/name", json!("bad/name")),
+        ("/jobs/0/glb", json!(dir.join("../escaped.glb"))),
+    ] {
+        let mut bad = batch.clone();
+        *bad.pointer_mut(field).unwrap() = value;
+        assert!(!run(&access, &bad.to_string()).0, "{field}");
+    }
+    for (out, pipe) in [(low, code), (dir.join("Next.glb"), "a = bogus()")] {
+        let args = json!({"jobs":[changed["jobs"][0],{"name":"Next","glb":out,"parts":[{"name":"p","pipe":pipe}]}]});
+        assert!(!run(&access, &args.to_string()).0);
+        assert_eq!(bytes, fs::read(&file).unwrap());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

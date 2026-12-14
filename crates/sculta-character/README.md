@@ -1,5 +1,7 @@
 # Sculta Character
 
+For interactive objects, scenery, collision shapes, attachment points and cached builds, see [Game props](PROPS.md).
+
 For imported models, creatures, custom skeletons, motion transfer and scenes, start with [Rigs, motion and cutscenes](ANIMATION.md). The same binary supports a general GLB workflow and the humanoid recipe editor below.
 
 Generate a skinned, stylized humanoid from a JSON recipe. The native CLI, Rust library and MCP tools work offline after the first build. Keep one character open for small edits, build a fresh recipe in one call, or generate a batch of independent variants. Keep the recipe with your game source.

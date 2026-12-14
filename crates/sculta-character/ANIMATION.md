@@ -4,6 +4,8 @@ Use the optional `sculta-character` binary to build portable glTF 2.0 assets.
 It runs locally without a game engine or Blender. Keep the requests and source
 models so an agent can regenerate a shot. The consuming project owns animation
 state, gameplay rules, audio, lighting and engine-specific bone aliases.
+Use [game props](PROPS.md) to build articulated objects, then use the resulting
+GLB paths as actor sources.
 
 ## Run the example
 
@@ -78,6 +80,10 @@ the first two and `"$tool" cutscene --root .` for the last.
   Existing rigged models can skip `rig` and go straight to `motions` or
   `retarget`. Adding clips preserves the original mesh, skin, images,
   materials, existing animations and binary data.
+  For a v1 humanoid, new clips include `hold: false` and `in_place` in both
+  clip metadata locations. Translating Root or moving Hips horizontally
+  beyond the numeric tolerance marks a clip as moving. Existing contacts
+  remain attached to their original clips.
 * Choose `"template":"humanoid"`, `"quadruped"` or `"winged"` inside `rig`,
   or supply 2–128 uniquely named joints in parent-first order. The first
   joint is the motion pivot. Positions and `overrides` are absolute fractions
