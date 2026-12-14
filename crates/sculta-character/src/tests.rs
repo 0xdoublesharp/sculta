@@ -132,6 +132,27 @@ fn rejects_ambiguous_and_invalid_inputs() {
 }
 
 #[test]
+fn palette_recolors_and_mode_changes_match_fresh_exports() {
+    let mut r = Recipe::default();
+    let mut session = crate::Session::new(r.clone()).unwrap();
+    let original = session.glb().unwrap().to_vec();
+    let body = std::sync::Arc::clone(&session.model.groups[0]);
+    r.texture = crate::TextureMode::Palette;
+    // Equal swatches must still be independent after a cached dye edit.
+    for dye in [r.accent.clone(), r.coat.clone()] {
+        r.coat = dye;
+        session.update(r.clone()).unwrap();
+        assert!(session.glb().unwrap() == Character::generate(r.clone()).unwrap().glb());
+        assert!(session.model.atlas.tiles.is_empty());
+        assert_eq!(session.model.atlas.passes, 0);
+        assert!(std::sync::Arc::ptr_eq(&body, &session.model.groups[0]));
+    }
+    r.texture = crate::TextureMode::Paintable;
+    session.update(r).unwrap();
+    assert!(session.glb().unwrap() == original);
+}
+
+#[test]
 fn cached_revisions_match_fresh_exports() {
     use std::sync::Arc;
     let mut recipe = Recipe::default();

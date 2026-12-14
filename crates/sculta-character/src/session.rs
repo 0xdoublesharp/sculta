@@ -69,14 +69,15 @@ impl Session {
                     .zip(&old.groups)
                     .take(builtins(old))
                     .all(|(a, b)| Arc::ptr_eq(a, b)));
-        if same_atlas {
+        let same_texture = model.recipe.texture == old.recipe.texture;
+        if same_texture && same_atlas {
             model.atlas = old.atlas.clone();
             if !crate::anatomy::same_paint(&model.palette, &old.palette) {
                 model.atlas.png = Arc::default();
             }
         }
         let same_materials = model.recipe.extras == old.recipe.extras;
-        let prepared = if same_geometry && same_materials {
+        let prepared = if same_geometry && same_materials && same_texture {
             self.prepared.clone()
         } else {
             None

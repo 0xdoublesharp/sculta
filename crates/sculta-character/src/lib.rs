@@ -43,6 +43,13 @@ pub enum Detail {
     Standard,
     High,
 }
+/// Paintable UV islands or one exact sRGB swatch per generated surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TextureMode {
+    Paintable,
+    Palette,
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Accessory {
@@ -73,6 +80,7 @@ pub struct Recipe {
     pub leather: String,
     pub trousers: String,
     pub detail: Detail,
+    pub texture: TextureMode,
     pub clips: Vec<Clip>,
     pub extras: Vec<Accessory>,
 }
@@ -98,6 +106,7 @@ impl Default for Recipe {
             leather: "#65322a".into(),
             trousers: "#27324b".into(),
             detail: Detail::Standard,
+            texture: TextureMode::Paintable,
             clips: vec![Clip::Idle, Clip::Walk, Clip::Run, Clip::Wave],
             extras: vec![],
         }
@@ -238,6 +247,12 @@ impl Character {
         })
     }
     fn texture(&mut self) -> Result<(), String> {
+        if self.recipe.texture == TextureMode::Palette {
+            if self.atlas.png.is_empty() {
+                self.atlas.png = atlas::swatches(&self.groups, &self.palette, self.texture_size())?;
+            }
+            return Ok(());
+        }
         if self.atlas.tiles.is_empty() {
             self.atlas = atlas::pack(&self.groups)?;
         }
@@ -302,14 +317,38 @@ impl Character {
     pub fn atlas_png(&self) -> &[u8] {
         &self.atlas.png
     }
-    pub fn chart_sizes(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
-        self.atlas.tiles.iter().map(|t| {
-            if t.rotated {
-                (4 * t.h, 4 * t.w)
-            } else {
-                (4 * t.w, 4 * t.h)
+    /// Side length of the selected square base-color image in pixels.
+    pub fn texture_size(&self) -> usize {
+        match self.recipe.texture {
+            TextureMode::Paintable => atlas::SIZE,
+            TextureMode::Palette => {
+                let count = self.chart_count();
+                let side = count.isqrt();
+                (side + usize::from(side * side < count)).next_power_of_two()
             }
-        })
+        }
+    }
+    fn chart_count(&self) -> usize {
+        self.groups.iter().map(|g| g.charts.len()).sum()
+    }
+    pub fn chart_sizes(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let swatches = if self.recipe.texture == TextureMode::Palette && !self.atlas.png.is_empty()
+        {
+            self.chart_count()
+        } else {
+            0
+        };
+        self.atlas
+            .tiles
+            .iter()
+            .map(|t| {
+                if t.rotated {
+                    (4 * t.h, 4 * t.w)
+                } else {
+                    (4 * t.w, 4 * t.h)
+                }
+            })
+            .chain(std::iter::repeat_n((1, 1), swatches))
     }
     pub fn preview(
         &self,

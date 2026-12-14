@@ -45,7 +45,7 @@ function view(id) {
 }
 function data(id) {
   const a = doc.accessors[id], v = view(a.bufferView);
-  const T = {5121:Uint8Array,5125:Uint32Array,5126:Float32Array}[a.componentType];
+  const T = {5121:Uint8Array,5123:Uint16Array,5125:Uint32Array,5126:Float32Array}[a.componentType];
   return new T(v.buffer,v.byteOffset,v.byteLength/T.BYTES_PER_ELEMENT);
 }
 const recipe = doc.asset.extras.recipe, skin = doc.skins[0], h = recipe.height;
@@ -120,7 +120,9 @@ async function start(){
   const uni=name=>gl.getUniformLocation(program,name);
   const loc=Object.fromEntries(['rotation','offset','face','camera','lens','base'].map(s=>[s,uni(s)]));
   gl.bindTexture(gl.TEXTURE_2D,gl.createTexture());
-  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+  const sampler=doc.samplers[doc.textures[0].sampler];
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,sampler.minFilter);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,sampler.magFilter);
   const img=new Image();img.src=$('texture').href;await img.decode();
   gl.texImage2D(gl.TEXTURE_2D,0,gl.SRGB8_ALPHA8,gl.RGBA,gl.UNSIGNED_BYTE,img);
   const meshes=doc.meshes.map((mesh,meshIndex)=>{
@@ -139,7 +141,8 @@ async function start(){
     const index=data(p.indices);
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,index,gl.STATIC_DRAW);
     const base=doc.materials[p.material].pbrMetallicRoughness.baseColorFactor||[0,0,0,0];
-    return {vao,base,count:index.length,node:doc.nodes.findIndex(node=>node.mesh===meshIndex)};
+    return {vao,base,count:index.length,indexType:doc.accessors[p.indices].componentType,
+      node:doc.nodes.findIndex(node=>node.mesh===meshIndex)};
   });
   const parent=joints.map((_,i)=>joints.findIndex(j=>j.children?.includes(i)));
   const inv=data(skin.inverseBindMatrices);
@@ -186,7 +189,7 @@ async function start(){
     for(const m of meshes){
       gl.uniform2fv(loc.face,morphs[m.node]||[0,0]);
       gl.uniform4fv(loc.base,m.base);gl.bindVertexArray(m.vao);
-      gl.drawElements(gl.TRIANGLES,m.count,gl.UNSIGNED_INT,0);
+      gl.drawElements(gl.TRIANGLES,m.count,m.indexType,0);
     }
     const screen=([x,y,z])=>[W/2+(a*x-b*z)*k*H/2,H/2-((y-center)*c-(b*x+a*z)*d)*k*H/2];
     Object.assign($('shadow').style,{top:(50+50*center*c*k)+'%',width:(24*k*h/aspect)+'%',height:(6*k*h)+'%'});

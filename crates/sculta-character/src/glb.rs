@@ -2,7 +2,7 @@
 //! result back through the static Sculta exporter would lose its bindings.
 use super::{
     rig::{Morph, COUNT, HIPS, NAMES},
-    Character, V,
+    Character, TextureMode, V,
 };
 use serde_json::{json, Value};
 
@@ -41,6 +41,45 @@ impl Buffer {
         self.accessors
             .push(json!({"bufferView":view,"count":count,"componentType":ty,"type":kind}));
         i
+    }
+    fn indices(&mut self, triangles: &[[usize; 3]], vertices: usize) -> usize {
+        let start = self.bin.len();
+        // glTF reserves the maximum index of each component type for primitive restart.
+        let short = vertices <= u16::MAX as usize;
+        let count = triangles.len() * 3;
+        if short {
+            self.bin.reserve(count * 2);
+            for &i in triangles.as_flattened() {
+                self.bin.extend_from_slice(&(i as u16).to_le_bytes());
+            }
+        } else {
+            self.bin.reserve(count * 4);
+            for &i in triangles.as_flattened() {
+                self.bin.extend_from_slice(&(i as u32).to_le_bytes());
+            }
+        }
+        let view = self.finish_view(start);
+        self.accessor(view, count, "SCALAR", if short { 5123 } else { 5125 })
+    }
+
+    fn palette_uvs(&mut self, group: &crate::Group, first: usize, side: usize) -> usize {
+        let start = self.bin.len();
+        self.bin.reserve(group.vertices.len() * 4);
+        // Normalized u16 pairs keep each attribute four-byte aligned. Sample
+        // texel centers even when two identical colors later diverge on edit.
+        let center =
+            |n: usize| (((n as f32 + 0.5) / side as f32 * 65535.).round() as u16).to_le_bytes();
+        for (slot, chart) in (first..).zip(&group.charts) {
+            let [a, b] = center(slot % side);
+            let [c, d] = center(slot / side);
+            for _ in chart.range.clone() {
+                self.bin.extend_from_slice(&[a, b, c, d]);
+            }
+        }
+        let view = self.finish_view(start);
+        let id = self.accessor(view, group.vertices.len(), "VEC2", 5123);
+        self.accessors[id]["normalized"] = json!(true);
+        id
     }
     fn floats<const N: usize>(
         &mut self,
@@ -149,6 +188,9 @@ pub(crate) struct Prepared {
 impl Prepared {
     pub fn new(model: &Character) -> Self {
         let mut buf = Buffer::default();
+        // Positions, normals, skin, shading and UVs, followed by triangle indices.
+        buf.bin
+            .reserve(model.vertices() * 56 + model.triangles() * 6);
         let rig = &model.rig;
         let mut nodes: Vec<_> = rig
             .iter()
@@ -177,6 +219,8 @@ impl Prepared {
             json!({"name":"Paint","pbrMetallicRoughness":{"baseColorTexture":{"index":0},"metallicFactor":0,"roughnessFactor":0.71}}),
         ];
         let mut tiles = model.atlas.tiles.iter();
+        let mut first_swatch = 0;
+        let side = model.texture_size();
         for g in &model.groups {
             let first_view = buf.views.len();
             let verts = &g.vertices;
@@ -206,14 +250,8 @@ impl Prepared {
                 }),
                 false,
             );
-            let indices: Vec<u8> = g
-                .tris
-                .iter()
-                .flatten()
-                .flat_map(|&j| (j as u32).to_le_bytes())
-                .collect();
             let index_view = buf.views.len();
-            let idx = buf.push(&indices, g.tris.len() * 3, "SCALAR", 5125);
+            let idx = buf.indices(&g.tris, verts.len());
             let mut attrs = json!({"POSITION":pos,"NORMAL":normal,"JOINTS_0":joints,"WEIGHTS_0":weights,"COLOR_0":col});
             let mut material = 0;
             if g.charts.is_empty() {
@@ -227,6 +265,9 @@ impl Prepared {
 
                 material = materials.len();
                 materials.push(json!({"pbrMetallicRoughness":{"baseColorFactor":[r,g,b,1.],"metallicFactor":0,"roughnessFactor":0.68}}));
+            } else if model.recipe.texture == TextureMode::Palette {
+                attrs["TEXCOORD_0"] = json!(buf.palette_uvs(g, first_swatch, side));
+                first_swatch += g.charts.len();
             } else {
                 // Keep the original UVs on shared parts so changing another part's
                 // packing never applies the atlas transform twice.
@@ -284,12 +325,16 @@ impl Prepared {
         let mut buf = metadata.clone();
         let animations = tracks(model, &mut buf, morphs);
         let image = buf.view(&model.atlas.png);
+        let filter = match model.recipe.texture {
+            TextureMode::Paintable => 9729,
+            TextureMode::Palette => 9728,
+        };
         let mut doc = json!({
         "asset":{"version":"2.0","generator":"sculta-character","extras":{"recipe":model.recipe,"rig":model.rig_info()}},
         "scene":0,"scenes":[{"name":model.recipe.name,"nodes":roots}],"nodes":nodes,"meshes":meshes,
         "skins":[{"name":"Humanoid","joints":(0..COUNT).collect::<Vec<_>>(),"skeleton":0,"inverseBindMatrices":inverse}],
         "materials":materials,"images":[{"bufferView":image,"mimeType":"image/png"}],"textures":[{"source":0,"sampler":0}],
-        "samplers":[{"magFilter":9729,"minFilter":9729,"wrapS":33071,"wrapT":33071}],
+        "samplers":[{"magFilter":filter,"minFilter":filter,"wrapS":33071,"wrapT":33071}],
         "buffers":[{"byteLength":buf.base+buf.bin.len()}]
         });
         doc["accessors"] = Value::Array(buf.accessors);
@@ -314,5 +359,25 @@ impl Prepared {
         out.extend_from_slice(prefix);
         out.extend(buf.bin);
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Buffer;
+
+    #[test]
+    fn index_width_reserves_restart_and_aligns_the_next_view() {
+        let mut buf = Buffer::default();
+        let small = buf.indices(&[[0, 1, 65534]], 65535);
+        let large = buf.indices(&[[0, 65535, 65536]], 65537);
+        assert_eq!(buf.accessors[small]["componentType"], 5123);
+        assert_eq!(buf.views[0]["byteLength"], 6);
+        assert_eq!(&buf.bin[..8], &[0, 0, 1, 0, 254, 255, 0, 0]);
+        assert_eq!(buf.accessors[large]["componentType"], 5125);
+        assert_eq!(buf.views[1]["byteOffset"], 8);
+        assert_eq!(&buf.bin[8..], &[0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 1, 0]);
+        let boundary = buf.indices(&[[0, 1, 65535]], 65536);
+        assert_eq!(buf.accessors[boundary]["componentType"], 5125);
     }
 }

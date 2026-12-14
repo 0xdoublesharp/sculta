@@ -1,5 +1,5 @@
 //! Shared one-shot, incremental and batch operations for CLI and MCP.
-use super::{atlas, motion::SOCKETS, Check, Clip, Recipe, Role, Session, NAMES};
+use super::{motion::SOCKETS, Check, Clip, Recipe, Role, Session, NAMES};
 use sculta_core::fs_roots::{canonical_path, check_inside_roots};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -78,6 +78,7 @@ pub fn schema() -> Value {
     "hair":{"enum":["crop","braids","bun","bald"]},"ears":{"enum":["elf","human"]},
     "goggles":{"type":"boolean"},"backpack":{"type":"boolean"},"scarf":{"type":"boolean"},
     "expressive":{"type":"boolean","description":"Add head turns, wrist follow-through, braid and scarf sway without changing the skeleton or leg cadence."},
+    "texture":{"enum":["paintable","palette"],"default":"paintable","description":"Choose a paintable 1024px atlas or a compact palette of exact surface colors for games."},
     "detail":{"enum":["low","standard","high"]},"clips":{"type":"array","uniqueItems":true,"maxItems":Clip::ALL.len(),"items":{"enum":Clip::ALL}},
     "extras":{"type":"array","maxItems":12,"items":{"type":"object","additionalProperties":false,"required":["bone","code","color"],"properties":{
     "bone":{"enum":anchors},"code":{"type":"string","maxLength":4096,"description":"Named Sculta-Pipe solids in metres relative to a joint or socket. Z up, front -Y. No filesystem imports."},"color":{"type":"string","pattern":"^#[0-9a-fA-F]{6}$"}}}}
@@ -99,7 +100,7 @@ pub fn schema() -> Value {
      "glb":{"type":"string","description":"Animated .glb output path"},
      "preview":{"type":"string","description":"Posed .png output path"},
      "viewer":{"type":"string","description":"Offline .html player output path"},
-     "atlas":{"type":"string","description":"Paintable .png base color texture output path"},
+     "atlas":{"type":"string","description":"Save the selected base color PNG alongside the model"},
      "draft":{"type":"boolean","description":"Fast PNG with skinned normals and no crease outlines. Does not change exports."},
      "image":{"type":"boolean","description":"Return inline PNG to inspect"},
      "size":{"type":"integer","minimum":128,"maximum":2048},
@@ -205,7 +206,7 @@ fn outputs(session: &mut Session, req: &Request, roots: &[PathBuf]) -> Response 
     let used = model.chart_sizes().map(|(w, h)| w * h).sum::<usize>();
     let mut summary = json!({"ok":true,"name":model.recipe.name,"joints":NAMES.len(),"vertices":model.vertices(),"triangles":model.triangles(),
  "meshes":model.groups.iter().map(|g|&g.name).collect::<Vec<_>>(),"clips":model.recipe.clips,"morphs":model.groups.iter().filter_map(|g|g.morph).flat_map(|m|m.names()).collect::<Vec<_>>(),
- "atlas":{"size":atlas::SIZE,"charts":model.atlas.tiles.len(),"padded_pixels":used,"packing_passes":model.atlas.passes},
+ "atlas":{"mode":model.recipe.texture,"size":model.texture_size(),"charts":model.chart_sizes().count(),"padded_pixels":used,"packing_passes":model.atlas.passes},
  "files":files});
     if let Some(report) = report {
         summary["check"] = report;
@@ -335,7 +336,7 @@ pub fn catalog() -> Value {
     json!({"roles":{"outpost_npc":Role::OutpostNpc.required(),"playable_character":Role::PlayableCharacter.required()},
         "motions":Clip::ALL.map(|c| json!({"clip":c,"duration":c.duration(),"loop":c.loops(),"hold":c==Clip::Death})),
         "sockets":SOCKETS,"bones":NAMES,"hair":fields["hair"]["enum"],"ears":fields["ears"]["enum"],
-        "detail":fields["detail"]["enum"],"optional_parts":["backpack","goggles","scarf"],"expressive":fields["expressive"]})
+        "detail":fields["detail"]["enum"],"texture":fields["texture"]["enum"],"optional_parts":["backpack","goggles","scarf"],"expressive":fields["expressive"]})
 }
 
 fn check_call(mut args: Value, roots: &[PathBuf], editor: &mut Editor, repair: bool) -> Response {

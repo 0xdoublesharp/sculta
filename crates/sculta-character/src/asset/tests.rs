@@ -22,6 +22,77 @@ fn lightweight() -> Asset {
 }
 
 #[test]
+fn palette_preserves_surface_colors_skin_and_animation() {
+    let mut recipe: crate::Recipe =
+        serde_json::from_str(include_str!("../../examples/rowan.json")).unwrap();
+    recipe.expressive = true;
+    let paint = crate::Character::generate(recipe.clone()).unwrap().glb();
+    recipe.texture = crate::TextureMode::Palette;
+    let model = crate::Character::generate(recipe).unwrap();
+    let bytes = model.glb();
+    assert!(bytes.len() < paint.len());
+    let a = Asset::parse(&paint).unwrap();
+    let b = Asset::parse(&bytes).unwrap();
+    for key in ["meshes", "nodes", "skins", "animations", "materials"] {
+        assert_eq!(a.doc[key], b.doc[key]);
+    }
+    let view = |m: &Asset, id: &Value| {
+        let v = &m.doc["bufferViews"][super::index(id).unwrap()];
+        let start = super::index(&v["byteOffset"]).unwrap();
+        start..start + super::index(&v["byteLength"]).unwrap()
+    };
+    for (i, acc) in array(&a.doc, "accessors").unwrap().iter().enumerate() {
+        if acc["type"] == "VEC2" {
+            continue;
+        }
+        assert_eq!(*acc, b.doc["accessors"][i]);
+        assert_eq!(
+            a.bin[view(&a, &acc["bufferView"])],
+            b.bin[view(&b, &acc["bufferView"])]
+        );
+    }
+    assert_eq!(b.doc["samplers"][0]["minFilter"], 9728);
+    assert_eq!(b.doc["samplers"][0]["magFilter"], 9728);
+    let side = model.texture_size();
+    let mut rgb = vec![0; side * side * 3];
+    let mut slot = 0;
+    for (i, group) in model.groups.iter().enumerate() {
+        let p = &b.doc["meshes"][i]["primitives"][0];
+        let uv = &p["attributes"]["TEXCOORD_0"];
+        if group.charts.is_empty() {
+            assert!(uv.is_null());
+            continue;
+        }
+        assert_eq!(
+            b.doc["accessors"][super::index(uv).unwrap()]["normalized"],
+            true
+        );
+        let (_, mut rows) = b.rows(uv, "VEC2", 2, &[5123]).unwrap();
+        for chart in &group.charts {
+            let color = group.vertices[chart.range.start]
+                .color
+                .resolve(&model.palette);
+            rgb[slot * 3..slot * 3 + 3].copy_from_slice(&color.to_be_bytes()[1..]);
+            for v in &group.vertices[chart.range.clone()] {
+                assert_eq!(v.color.resolve(&model.palette), color);
+                let pair = rows.next().unwrap();
+                let texel = |lo, hi| u16::from_le_bytes([lo, hi]) as usize * side / 65535;
+                assert_eq!(
+                    texel(pair[0], pair[1]) + side * texel(pair[2], pair[3]),
+                    slot
+                );
+            }
+            slot += 1;
+        }
+        assert!(rows.next().is_none());
+    }
+    assert_eq!(
+        b.bin[view(&b, &b.doc["images"][0]["bufferView"])],
+        sculta_core::render::encode_rgb_png(side, side, rgb).unwrap()
+    );
+}
+
+#[test]
 fn clip_edit_preserves_texture_skin_and_binary_prefix() {
     let mut m = generated();
     let doc = m.doc.clone();

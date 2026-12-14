@@ -9,7 +9,7 @@ use std::{
     process::ExitCode,
 };
 
-const HELP:&str="sculta-character defaults | catalog | schema [session|batch|check|asset|cutscene|props] | asset|cutscene|props [--root DIR] | --mcp [--root DIR] | session [--root DIR] | batch [--root DIR] | build|check|repair [recipe.json|-] [--role outpost_npc|playable_character] [--max-triangles N] [--max-meshes N] [--out hero.glb] [--viewer hero.html] [--atlas color.png] [--preview pose.png] [--draft] [--pose idle|walk|run|wave|attack|hit|death] [--phase 0..1] [--size 128..2048] [--view threequarter|portrait|front|back|left|right|top|iso|quad]";
+const HELP:&str="sculta-character defaults | catalog | schema [session|batch|check|asset|cutscene|props] | asset|cutscene|props [--root DIR] | --mcp [--root DIR] | session [--root DIR] | batch [--root DIR] | build|check|repair [recipe.json|-] [--role outpost_npc|playable_character] [--max-triangles N] [--max-meshes N] [--out hero.glb] [--viewer hero.html] [--texture paintable|palette] [--atlas color.png] [--preview pose.png] [--draft] [--pose idle|walk|run|wave|attack|hit|death] [--phase 0..1] [--size 128..2048] [--view threequarter|portrait|front|back|left|right|top|iso|quad]";
 fn run(args: &[String]) -> Result<bool, String> {
     let (command, rest) = args.split_first().ok_or(HELP)?;
     let result = match command.as_str() {
@@ -82,6 +82,10 @@ fn run(args: &[String]) -> Result<bool, String> {
                     "--out" => req.glb = Some(val.clone()),
                     "--preview" => req.preview = Some(val.clone()),
                     "--atlas" => req.atlas = Some(val.clone()),
+                    "--texture" => {
+                        req.recipe.texture =
+                            serde_json::from_value(json!(val)).map_err(|e| e.to_string())?;
+                    }
                     "--viewer" => req.viewer = Some(val.clone()),
                     "--view" => req.view = val.clone(),
                     "--pose" => {

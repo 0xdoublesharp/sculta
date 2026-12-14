@@ -114,9 +114,47 @@ fn character_agent_roundtrip() {
         assert_eq!(item["result"]["isError"], true)
     }
     assert_eq!(r[6]["result"]["isError"], false);
+    let atlas = path("palette.png");
+    let (ok, out) = run(
+        &[
+            "build",
+            "-",
+            "--texture",
+            "palette",
+            "--atlas",
+            &atlas,
+            "--out",
+            &glb,
+            "--viewer",
+            &html,
+        ],
+        &recipe.to_string(),
+    );
+    assert!(ok, "{out}");
+    let report = json(&out);
+    assert_eq!(report["atlas"]["mode"], "palette");
+    assert_eq!(report["atlas"]["packing_passes"], 0);
+    assert_eq!(report["atlas"]["charts"], report["atlas"]["padded_pixels"]);
+    let png = fs::read(atlas).unwrap();
+    let side = u32::from_be_bytes(png[16..20].try_into().unwrap());
+    assert_eq!(report["atlas"]["size"], side);
+    assert!(side < 1024);
+    let compact = fs::read(&glb).unwrap();
+    assert!(compact.len() < bytes.len());
+    let mut game = recipe;
+    game["texture"] = json!("palette");
+    let output = path("game.glb");
+    let (ok, res) = run(
+        &["--mcp", "--root", dir.to_str().unwrap()],
+        &request(7, json!({"recipe":game,"glb":output})).to_string(),
+    );
+    assert!(ok && json(&res)["result"]["isError"] == false, "{res}");
+    assert!(compact == fs::read(output).unwrap());
+    let (ok, out) = run(&["build", "--texture", "unknown", "--out", &glb], "");
+    assert!(!ok && json(&out)["error"].is_string());
     let (ok, out) = run(&["build", "-", "--out", &glb], r#"{"height":-1}"#);
     assert!(!ok && json(&out)["error"].is_string());
-    assert_eq!(fs::read(&glb).unwrap(), bytes);
+    assert!(fs::read(&glb).unwrap() == compact);
     fs::remove_dir_all(dir).unwrap();
 }
 

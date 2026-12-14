@@ -1,5 +1,5 @@
-//! A single paintable sRGB texture. Pack via bin-packing on a four-pixel grid.
-//! Charts share no pixels. Each includes a four-pixel color bleed on each edge.
+//! Paintable charts have four pixels of bleed on each edge. The game palette
+//! keeps one texel per chart so recoloring never changes a mesh's UVs.
 use crate::Group;
 use sculta_core::packing::pack_square;
 use std::{ops::Range, sync::Arc};
@@ -93,21 +93,37 @@ pub fn pack(groups: &[Arc<Group>]) -> Result<Atlas, String> {
     })
 }
 
+fn colors<'a>(groups: &'a [Arc<Group>], palette: &'a [u32]) -> impl Iterator<Item = [u8; 3]> + 'a {
+    groups.iter().flat_map(move |g| {
+        g.charts.iter().map(move |chart| {
+            let ink = g.vertices[chart.range.start].color;
+            let [_, r, g, b] = ink.resolve(palette).to_be_bytes();
+            [r, g, b]
+        })
+    })
+}
+
+pub fn swatches(groups: &[Arc<Group>], palette: &[u32], side: usize) -> Result<Arc<[u8]>, String> {
+    let mut pixels = Vec::with_capacity(side * side * 3);
+    for color in colors(groups, palette) {
+        pixels.extend(color);
+    }
+    pixels.resize(side * side * 3, 0);
+    sculta_core::render::encode_rgb_png(side, side, pixels).map(Arc::from)
+}
+
 impl Atlas {
     // Tile boundaries lie on the CELL grid. Paint one row of every band
     // and let the encoder repeat it, including bleed and unused space.
     pub fn paint(&mut self, groups: &[Arc<Group>], palette: &[u32]) -> Result<(), String> {
         let mut pixels = vec![0; SIZE * GRID * 3];
-        let inks = groups
-            .iter()
-            .flat_map(|g| g.charts.iter().map(|c| g.vertices[c.range.start].color));
-        for (t, ink) in self.tiles.iter().zip(inks) {
-            let color = ink.resolve(palette).to_be_bytes();
+        for (t, color) in self.tiles.iter().zip(colors(groups, palette)) {
             for y in t.y..t.y + t.h {
                 let start = (y * SIZE + t.x * CELL) * 3;
-                for pixel in pixels[start..start + t.w * CELL * 3].as_chunks_mut::<3>().0 {
-                    pixel.copy_from_slice(&color[1..]);
-                }
+                pixels[start..start + t.w * CELL * 3]
+                    .as_chunks_mut::<3>()
+                    .0
+                    .fill(color);
             }
         }
         self.png = Arc::from(sculta_core::render::encode_rgb_png_bands(

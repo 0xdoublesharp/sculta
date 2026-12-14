@@ -31,6 +31,22 @@ echo '{"name":"Ash","hair":"crop","ears":"human","goggles":false,"coat":"#31456d
 
 All options are optional. Omitted fields take the values from `defaults`. The command prints one JSON result. Invalid requests return a nonzero exit code. Run `schema` for the complete request format, including valid bones under `properties.recipe.properties.extras`. A CLI recipe contains only the fields inside `recipe`.
 
+## Choose a texture for game export
+
+Use `--texture palette` for characters that use the recipe's solid colors. This skips UV packing and stores one exact sRGB color per surface in a small square PNG. Recoloring keeps each surface in its own slot even when two colors match.
+
+```sh
+target/release/sculta-character build crates/sculta-character/examples/piper.json \
+  --texture palette --out piper-game.glb --viewer piper-game.html
+```
+
+Set `"texture":"palette"` in the recipe to keep this choice across builds. The CLI flag overrides the recipe for that build. In MCP or a CLI edit session, send `{"recipe":{"texture":"palette"},"glb":"piper-game.glb"}` to update the open character. Use `"texture":"paintable"` to switch back.
+
+* **Palette** uses nearest filtering without mipmaps. Keep these settings in the game engine to prevent colors from blending. Antialiasing can produce small differences along edges. Each surface samples one texel, so choose the paintable layout for logos, patterns or brushwork.
+* **Paintable** is the default. The built-in meshes share a 1024×1024 texture with four pixels of color bleed around each chart. Keep the layout when painting and reassign the edited PNG in the engine. Changing the shape can move the charts.
+
+`--atlas` saves the PNG embedded in the GLB in either mode. The response reports its mode and side length under `atlas`. Both modes use 16-bit triangle indices for meshes with at most 65,535 vertices and 32-bit indices for larger meshes. Mesh detail, joints, skin weights and animation are independent of the texture setting.
+
 ## Check a character for a game role
 
 Run these commands from the workspace root. Piper starts with the four default clips. The second command adds three missing actions and uses the highest detail at or below the requested level that fits the example budget.
@@ -155,13 +171,11 @@ model="$PWD/piper-game.glb"
 
 Require a final JSON line with `ok: true` and `scope: godot_cpu_skin`. The test imports the GLB, checks mesh bindings, samples skin positions from Godot bone transforms and weights, and inspects morph playback. Run the game's own rendered checks separately for controller blending, final appearance and foot planting.
 
-The built-in meshes share one embedded 1024² base-color texture. Each chart includes four pixels of bleed on each side. Padded area includes these borders. Painting the separate PNG requires reassigning the texture in the engine. Keep the same layout when painting. Changing a recipe can move the charts.
-
 The recipe editor builds one family of stylized humanoids. Keep the recipe to regenerate the body. Use [`asset`](ANIMATION.md) to bind other models or append clips to an existing rig. Sculta's static mesh importer and exporter discard skin and animation data.
 
 ## Packing
 
-Both the character tool and [Sculta's optional fast UV mode](../../docs/fast-uv.md) use the same `bin-packing` dependency. A single build shares one layout across all outputs. Preview-only requests, animation frames and viewer playback perform no packing. The library is linked into the generator, with no separate solver process required.
+The paintable layout and [Sculta's optional fast UV mode](../../docs/fast-uv.md) use the same `bin-packing` dependency. A single build shares one layout across all outputs. Palette exports, preview-only requests, animation frames and viewer playback perform no packing. The library is linked into the generator, with no separate solver process required.
 
 ## Rust and performance checks
 
