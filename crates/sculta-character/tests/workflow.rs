@@ -425,3 +425,86 @@ fn agent_can_discover_check_repair_then_inspect_in_place() {
     assert_eq!(info(7)["recipe"]["expressive"], true);
     assert_eq!(info(7)["recipe"]["clips"], json!(["wave", "idle"]));
 }
+
+#[test]
+fn asset_and_cutscene_roundtrip_across_cli_and_mcp() {
+    let dir = std::env::temp_dir().join(format!("sculta-film-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    let model = dir.join("bird.glb");
+    let scene = dir.join("scene.glb");
+    let asset = json!({"source":{"pipe":"core = icosphere(1,subdiv=1)"},"glb":model,
+        "rig":{"template":"winged","overrides":{"LeftWing":[0.65,0.6,0.5]}},
+        "motions":[{"name":"fly","duration":1.0,"loop":true,"events":[{"name":"beat","at":0.5}],
+            "tracks":[{"path":"rotation","node":"LeftWing","keys":[[0,0,0,0],[0.5,0,0,60],[1,0,0,0]]}]}]});
+    let (ok, out) = run(&["asset", "--root", root], &asset.to_string());
+    assert!(ok, "{out}");
+    let timeline = json!({"name":"Dawn","duration":2,"fps":12,"glb":scene,"actors":[
+        {"id":"bird","source":model,"cues":[{"at":0,"clip":"fly","speed":2.0,"offset":0.25}],
+            "path":[{"at":0,"position":[0,1,0]},{"at":2,"position":[1,2,3]}]},
+        {"id":"visitor","source":{"recipe":{"detail":"low","expressive":true}},
+            "cues":[{"at":0,"clip":"idle"},{"at":0.5,"clip":"wave","blend":0.35}]}],
+        "events":[{"name":"start","at":0}],
+        "camera":{"keys":[{"at":0,"position":[0,1,5],"target":[0,1,0]},
+            {"at":1,"cut":true,"position":[1,2,3],"target":[0,0,0]}]}});
+    let (ok, out) = run(&["cutscene", "--root", root], &timeline.to_string());
+    assert!(ok, "{out}");
+    let res = json(&out);
+    assert_eq!(res["frames"], 25);
+    assert_eq!(res["events"].as_array().unwrap().len(), 5);
+    assert_eq!(res["events"][1]["at"], 0.125);
+    assert_eq!(res["events"][4]["data"]["actor"], "bird");
+    let bytes = fs::read(&scene).unwrap();
+    let len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    let doc: Value = serde_json::from_slice(&bytes[20..20 + len]).unwrap();
+    assert_eq!(doc["skins"].as_array().unwrap().len(), 2);
+    assert_eq!(doc["animations"][0]["extras"]["events"], res["events"]);
+    assert_eq!(doc["cameras"][0]["type"], "perspective");
+    assert_eq!(doc["images"].as_array().unwrap().len(), 1);
+    for (i, node) in doc["nodes"].as_array().unwrap().iter().enumerate() {
+        if node["skin"].is_number() {
+            assert!(doc["scenes"][0]["nodes"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(i)));
+        }
+    }
+    let rpc = |id: i32, name: &str, args: Value| json!({"jsonrpc":"2.0","method":"tools/call","id":id,"params":{"name":name,"arguments":args}});
+    let requests = [
+        rpc(1, "character_asset", json!({"source":model})),
+        rpc(2, "character_asset", json!({"source":model,"glb":model})),
+        rpc(
+            3,
+            "character_asset",
+            json!({"source":dir.join("../outside.glb")}),
+        ),
+        rpc(4, "character_cutscene", timeline.clone()),
+        rpc(
+            5,
+            "character_asset",
+            json!({"source":model,"glb":dir.join("../escaped.glb")}),
+        ),
+    ];
+    let (ok, out) = run(&["--mcp", "--root", root], &lines(&requests));
+    let responses: Vec<_> = out.lines().map(json).collect();
+    assert!(ok && responses.len() == 5);
+    for (r, err) in responses.iter().zip([false, true, true, false, true]) {
+        assert_eq!(r["result"]["isError"], err);
+    }
+    assert!(bytes == fs::read(&scene).unwrap());
+    for (key, value) in [
+        ("/actors/0/cues/0/clip", json!("missing")),
+        ("/actors/1/id", json!("bird")),
+        ("/actors/1/cues/1/blend", json!(5)),
+        ("/camera/keys/0/target", json!([0, 1, 5])),
+        ("/events/0/at", json!(3)),
+        ("/actors/0/path/1/at", json!(0)),
+    ] {
+        let mut bad = timeline.clone();
+        *bad.pointer_mut(key).unwrap() = value;
+        let (ok, result) = run(&["cutscene", "--root", root], &bad.to_string());
+        assert!(!ok && json(&result)["error"].is_string(), "{key}");
+        assert!(bytes == fs::read(&scene).unwrap());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

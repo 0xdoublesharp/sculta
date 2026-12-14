@@ -1,5 +1,7 @@
 # Sculta Character
 
+For imported models, creatures, custom skeletons, motion transfer and scenes, start with [Rigs, motion and cutscenes](ANIMATION.md). The same binary supports a general GLB workflow and the humanoid recipe editor below.
+
 Generate a skinned, stylized humanoid from a JSON recipe. The native CLI, Rust library and MCP tools work offline after the first build. Keep one character open for small edits, build a fresh recipe in one call, or generate a batch of independent variants. Keep the recipe with your game source.
 
 ## Build and preview
@@ -153,7 +155,7 @@ Require a final JSON line with `ok: true` and `scope: godot_cpu_skin`. The test 
 
 The built-in meshes share one embedded 1024² base-color texture. Each chart includes four pixels of bleed on each side. Padded area includes these borders. Painting the separate PNG requires reassigning the texture in the engine. Keep the same layout when painting. Changing a recipe can move the charts.
 
-This generator builds one family of stylized humanoids. It does not auto-rig imported meshes. Sculta's static mesh importer and exporter discard skin and animation data, so use the recipe to make changes and regenerate the GLB.
+The recipe editor builds one family of stylized humanoids. Keep the recipe to regenerate the body. Use [`asset`](ANIMATION.md) to bind other models or append clips to an existing rig. Sculta's static mesh importer and exporter discard skin and animation data.
 
 ## Packing
 

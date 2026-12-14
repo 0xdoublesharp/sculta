@@ -9,7 +9,7 @@ use std::{
     process::ExitCode,
 };
 
-const HELP:&str="sculta-character defaults | catalog | schema [session|batch|check] | --mcp [--root DIR] | session [--root DIR] | batch [--root DIR] | build|check|repair [recipe.json|-] [--role outpost_npc|playable_character] [--max-triangles N] [--max-meshes N] [--out hero.glb] [--viewer hero.html] [--atlas color.png] [--preview pose.png] [--draft] [--pose idle|walk|run|wave|attack|hit|death] [--phase 0..1] [--size 128..2048] [--view threequarter|portrait|front|back|left|right|top|iso|quad]";
+const HELP:&str="sculta-character defaults | catalog | schema [session|batch|check|asset|cutscene] | asset|cutscene [--root DIR] | --mcp [--root DIR] | session [--root DIR] | batch [--root DIR] | build|check|repair [recipe.json|-] [--role outpost_npc|playable_character] [--max-triangles N] [--max-meshes N] [--out hero.glb] [--viewer hero.html] [--atlas color.png] [--preview pose.png] [--draft] [--pose idle|walk|run|wave|attack|hit|death] [--phase 0..1] [--size 128..2048] [--view threequarter|portrait|front|back|left|right|top|iso|quad]";
 fn run(args: &[String]) -> Result<bool, String> {
     let (command, rest) = args.split_first().ok_or(HELP)?;
     let result = match command.as_str() {
@@ -22,12 +22,18 @@ fn run(args: &[String]) -> Result<bool, String> {
             workflow::serve(&roots).map_err(|e| e.to_string())?;
             return Ok(true);
         }
-        "batch" => {
+        "batch" | "asset" | "cutscene" => {
             let roots =
                 sculta_core::fs_roots::parse_mcp_root_args(rest, env::var("SCULTA_MCP_ROOT").ok())?;
             let args = serde_json::from_reader(io::stdin().lock()).map_err(|e| e.to_string())?;
-            workflow::batch(args, &roots)?
+            match command.as_str() {
+                "asset" => sculta_character::asset::build(args, &roots)?,
+                "cutscene" => sculta_character::asset::cutscene(args, &roots)?,
+                _ => workflow::batch(args, &roots)?,
+            }
         }
+        "schema" if rest == ["asset"] => sculta_character::asset::asset_schema(),
+        "schema" if rest == ["cutscene"] => sculta_character::asset::sequence_schema(),
         "schema" if rest == ["session"] => workflow::edit_schema(),
         "schema" if rest == ["batch"] => workflow::batch_schema(),
         "schema" if rest == ["check"] => workflow::check_schema(),

@@ -368,6 +368,8 @@ fn call(params: &Value, roots: &[PathBuf], editor: &mut Editor) -> Response {
             roots,
         ),
         Some("character_edit") => editor.edit(args, roots),
+        Some("character_asset") => Ok((crate::asset::build(args, roots)?, None)),
+        Some("character_cutscene") => Ok((crate::asset::cutscene(args, roots)?, None)),
         Some("character_catalog") if args == json!({}) => Ok((catalog(), None)),
         Some("character_check") => check_call(args, roots, editor, false),
         Some("character_repair") => check_call(args, roots, editor, true),
@@ -406,7 +408,9 @@ fn rpc(msg: &Value, roots: &[PathBuf], editor: &mut Editor) -> Option<Value> {
           {"name":"character_repair","description":"Add required clips and reduce detail to meet an explicit triangle limit. Commit to the open character only if all checks pass. Providing recipe works independently. Returns the exact recipe on success.","inputSchema":check_schema()},
           {"name":"character_edit","description":"One character per connection. Start with action=create. Update only changed recipe fields. Arrays replace. Inspect returns the full recipe and posed joints. Output and pose options apply once. Close frees the model.","inputSchema":edit_schema()},
           {"name":"character_batch","description":"Build independent recipes in parallel with distinct output paths. Results follow input order.","inputSchema":batch_schema()},
-          {"name":"character_defaults","description":"Read editable recipe defaults and valid joint names.","inputSchema":{"type":"object","additionalProperties":false,"properties":{}}}
+          {"name":"character_defaults","description":"Read editable recipe defaults and valid joint names.","inputSchema":{"type":"object","additionalProperties":false,"properties":{}}},
+          {"name":"character_asset","description":"Inspect a GLB, recipe or Pipe mesh. Optionally fit a rig to static geometry, author motion curves, transfer clips, then save a new GLB. Positions Y-up, time in seconds.","inputSchema":crate::asset::asset_schema()},
+          {"name":"character_cutscene","description":"Bake a portable GLB with actors, clip cues, crossfades, paths, camera shots and timed events. Time in seconds, Y-up metres, XYZ degrees.","inputSchema":crate::asset::sequence_schema()}
         ]}),
         "tools/call" => {
             match call(params, roots, editor) {

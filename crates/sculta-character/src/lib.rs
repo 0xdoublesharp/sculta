@@ -1,5 +1,6 @@
 //! A deterministic, opt-in humanoid asset generator for Sculta.
 mod anatomy;
+pub mod asset;
 mod atlas;
 mod check;
 pub use check::{Check, Role};
