@@ -198,11 +198,16 @@ impl Asset {
         let begin = optional(view, "byteOffset", 0)?;
         let off = optional(acc, "byteOffset", 0)?;
         let len = index(&view["byteLength"])?;
+        let end_in_view = count
+            .checked_sub(1)
+            .and_then(|n| n.checked_mul(stride))
+            .and_then(|span| off.checked_add(span))
+            .and_then(|end| end.checked_add(size));
         if count == 0
             || stride < size
             || stride > 252
             || count > 4_000_000
-            || off + (count - 1) * stride + size > len
+            || end_in_view.is_none_or(|end| end > len)
         {
             return Err("invalid accessor range, stride or count".into());
         }

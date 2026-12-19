@@ -136,16 +136,21 @@ pub fn audit_cnc_mesh(part_name: &str, mesh: &PolyMesh, opts: CncOptions) -> Res
             "cannot run CNC DFM on empty mesh '{part_name}'"
         )));
     }
-    let mut scaled = mesh.clone();
-    if opts.scale_to_mm.is_finite()
+    let scaled_owned;
+    let scaled: &PolyMesh = if opts.scale_to_mm.is_finite()
         && opts.scale_to_mm > 0.0
         && (opts.scale_to_mm - 1.0).abs() > 1e-12
     {
-        scaled.scale(Vec3::splat(opts.scale_to_mm));
-    }
+        let mut m = mesh.clone();
+        m.scale(Vec3::splat(opts.scale_to_mm));
+        scaled_owned = m;
+        &scaled_owned
+    } else {
+        mesh
+    };
 
-    let inv = MeshInvariants::compute(&scaled);
-    let feats = extract_features(&scaled);
+    let inv = MeshInvariants::compute(scaled);
+    let feats = extract_features(scaled);
     let mut checks = Vec::with_capacity(6);
 
     // 1. Watertight solid
@@ -212,8 +217,8 @@ pub fn audit_cnc_mesh(part_name: &str, mesh: &PolyMesh, opts: CncOptions) -> Res
     });
 
     // 3. Internal concave corner radii (using exact AnalyticSurface concave cylinders + sharp concave dihedral check)
-    let min_concave_r = min_concave_fillet_radius(&scaled);
-    let sharp_concave_edges = count_sharp_concave_internal_edges(&scaled);
+    let min_concave_r = min_concave_fillet_radius(scaled);
+    let sharp_concave_edges = count_sharp_concave_internal_edges(scaled);
     checks.push(if let Some(r) = min_concave_r {
         if r + 1e-4 >= opts.min_endmill_radius_mm {
             CncCheck {

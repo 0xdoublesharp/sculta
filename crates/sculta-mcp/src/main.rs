@@ -257,6 +257,10 @@ fn export_options<'a>(args: &'a Value, paths: &[String]) -> Result<ExportOptions
         if !(0.0..=u32::MAX as f64).contains(&size) {
             return Err(format!("ERR: 'size' must be a non-negative 32-bit integer, got {size}"));
         }
+        const MAX_RENDER_SIZE: f64 = 4096.0;
+        if !(1.0..=MAX_RENDER_SIZE).contains(&size) {
+            return Err(format!("ERR: 'size' must be between 1 and {MAX_RENDER_SIZE}, got {size}"));
+        }
         if !matches!(view.to_ascii_lowercase().as_str(),
             "quad" | "all" | "front" | "f" | "back" | "b" | "right" | "r" | "left" | "l" | "top" | "t" | "iso" | "hero"
         ) {

@@ -964,16 +964,12 @@ pub fn auto_orient(
     let mut fast_opts = options.clone();
     fast_opts.skip_wall_thickness = true;
 
-    let mut candidates = Vec::with_capacity(dirs.len() + 8);
-    let mut best_cand: Option<OrientCandidate> = None;
-    let mut best_mesh: Option<PolyMesh> = None;
-
-    let mut eval_one = |source: &str,
-                        down_dir: Vec3,
-                        base_rot: &[[f64; 3]; 3],
-                        yaw_deg: f64,
-                        compute_mbr: bool|
-     -> (bool, Option<f64>) {
+    let eval_single = |source: String,
+                       down_dir: Vec3,
+                       base_rot: &[[f64; 3]; 3],
+                       yaw_deg: f64,
+                       compute_mbr: bool|
+     -> (OrientCandidate, PolyMesh, bool, Option<f64>) {
         let rot = rotate_mat_z_deg(base_rot, yaw_deg);
         let cand_mesh = transform_and_align_mesh(mesh, &rot, &orig_bb, printer, options);
         let fast_report = audit_mesh(&cand_mesh, printer, material, &fast_opts);
@@ -992,10 +988,9 @@ pub fn auto_orient(
             None
         };
 
-        let idx = candidates.len();
         let cand = OrientCandidate {
-            index: idx,
-            source: source.into(),
+            index: 0,
+            source,
             down_direction: down_dir.to_array(),
             z_yaw_deg: yaw_deg,
             rotation_deg: matrix_to_euler_xyz_deg(&rot),
@@ -1016,27 +1011,19 @@ pub fn auto_orient(
             ams_swap_count: fast_report.stats.ams_swap_count,
             purge_mass_g: fast_report.stats.purge_mass_g,
         };
-
-        let is_better = match &best_cand {
-            None => true,
-            Some(prev) => cand.score + 1e-9 < prev.score,
-        };
-        if is_better {
-            best_cand = Some(cand.clone());
-            best_mesh = Some(cand_mesh);
-        }
-        candidates.push(cand);
-        (build_vol_ok, mbr_yaw)
+        (cand, cand_mesh, build_vol_ok, mbr_yaw)
     };
 
-    for (source, down_dir) in dirs {
+    let eval_dir_group = |source: &str, down_dir: Vec3| -> Vec<(OrientCandidate, PolyMesh)> {
         let base_rot = rotation_align_to_neg_z(down_dir);
-        let (fit_0, mbr_yaw) = eval_one(&source, down_dir, &base_rot, 0.0, true);
+        let (c0, m0, fit_0, mbr_yaw) = eval_single(source.to_string(), down_dir, &base_rot, 0.0, true);
+        let mut group = vec![(c0, m0)];
         if !fit_0 {
             let yaw_src = format!("{source}_yaw");
             let mut tested_yaws: Vec<f64> = vec![0.0, 90.0, 180.0, 270.0];
             for y in [90.0, 180.0, 270.0] {
-                let _ = eval_one(&yaw_src, down_dir, &base_rot, y, false);
+                let (c, m, _, _) = eval_single(yaw_src.clone(), down_dir, &base_rot, y, false);
+                group.push((c, m));
             }
             if let Some(yaw_mbr) = mbr_yaw {
                 let mbr_src = format!("{source}_mbr");
@@ -1047,10 +1034,81 @@ pub fn auto_orient(
                         .all(|&t| angle_diff_mod360(y, t) >= 0.05)
                     {
                         tested_yaws.push(y);
-                        let _ = eval_one(&mbr_src, down_dir, &base_rot, y, false);
+                        let (c, m, _, _) = eval_single(mbr_src.clone(), down_dir, &base_rot, y, false);
+                        group.push((c, m));
                     }
                 }
             }
+        }
+        group
+    };
+
+    // Evaluate direction groups in parallel on native (up to 8 P-cores), then fold in exact
+    // deterministic order so indices, candidate list, and tie-breaking are bit-identical.
+    #[cfg(not(target_arch = "wasm32"))]
+    let dir_groups: Vec<Vec<(OrientCandidate, PolyMesh)>> = {
+        let avail = std::thread::available_parallelism().map_or(1, usize::from);
+        let limit = std::env::var("SCULTA_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+            .map_or(avail.min(8), |n| n.min(64));
+        let workers = limit.min(dirs.len());
+        if workers > 1 {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let next = AtomicUsize::new(0);
+            let dirs_ref = &dirs;
+            let mut slots: Vec<Option<Vec<(OrientCandidate, PolyMesh)>>> =
+                (0..dirs.len()).map(|_| None).collect();
+            std::thread::scope(|s| {
+                let worker = || {
+                    let mut done = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= dirs_ref.len() {
+                            break;
+                        }
+                        let (ref src, dir) = dirs_ref[i];
+                        done.push((i, eval_dir_group(src, dir)));
+                    }
+                    done
+                };
+                let handles: Vec<_> = (1..workers).map(|_| s.spawn(worker)).collect();
+                let mut all = worker();
+                for h in handles {
+                    all.extend(h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)));
+                }
+                for (i, grp) in all {
+                    slots[i] = Some(grp);
+                }
+            });
+            slots
+                .into_iter()
+                .map(|g| g.expect("every orientation group evaluated"))
+                .collect()
+        } else {
+            dirs.iter().map(|(src, dir)| eval_dir_group(src, *dir)).collect()
+        }
+    };
+    #[cfg(target_arch = "wasm32")]
+    let dir_groups: Vec<Vec<(OrientCandidate, PolyMesh)>> =
+        dirs.iter().map(|(src, dir)| eval_dir_group(src, *dir)).collect();
+
+    let mut candidates = Vec::with_capacity(dirs.len() + 8);
+    let mut best_cand: Option<OrientCandidate> = None;
+    let mut best_mesh: Option<PolyMesh> = None;
+    for group in dir_groups {
+        for (mut cand, cand_mesh) in group {
+            cand.index = candidates.len();
+            let is_better = match &best_cand {
+                None => true,
+                Some(prev) => cand.score + 1e-9 < prev.score,
+            };
+            if is_better {
+                best_cand = Some(cand.clone());
+                best_mesh = Some(cand_mesh);
+            }
+            candidates.push(cand);
         }
     }
 

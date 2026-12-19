@@ -16,7 +16,7 @@ use crate::step_import::{import_step_bytes, inspect_step_bytes};
 use crate::{export_scene_to_path, load_cad_path_or_inline_with_roots, LoadedCadInput};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 pub fn tools_list_json() -> Value {
@@ -127,32 +127,107 @@ pub fn run_stdio_server() -> io::Result<()> {
     run_stdio_server_with_roots(&[])
 }
 
+const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const MAX_RENDER_SIZE: usize = 4096;
+
+fn read_bounded_line<R: io::BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> io::Result<Option<std::result::Result<String, usize>>> {
+    let mut raw = Vec::new();
+    let mut total = 0usize;
+    let mut oversized = false;
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            return if total == 0 {
+                Ok(None)
+            } else if oversized {
+                Ok(Some(Err(total)))
+            } else {
+                Ok(Some(Ok(String::from_utf8_lossy(&raw).into_owned())))
+            };
+        }
+        let nl = buf.iter().position(|&b| b == b'\n');
+        let take = nl.map_or(buf.len(), |i| i + 1);
+        total = total.saturating_add(take);
+        if total > max_bytes {
+            oversized = true;
+            raw.clear();
+        } else if !oversized {
+            raw.extend_from_slice(&buf[..take]);
+        }
+        reader.consume(take);
+        if nl.is_some() {
+            return if oversized {
+                Ok(Some(Err(total)))
+            } else {
+                Ok(Some(Ok(String::from_utf8_lossy(&raw).into_owned())))
+            };
+        }
+    }
+}
+
+fn parse_render_size(args: &Value) -> std::result::Result<usize, String> {
+    let Some(v) = args.get("size") else {
+        return Ok(512);
+    };
+    let Some(n) = v.as_u64() else {
+        return Err(format!("'size' must be an integer in 1..={MAX_RENDER_SIZE}"));
+    };
+    if n == 0 || n > MAX_RENDER_SIZE as u64 {
+        return Err(format!("'size' must be between 1 and {MAX_RENDER_SIZE}, got {n}"));
+    }
+    Ok(n as usize)
+}
+
 /// Run the stdio server with tool file reads and writes limited to `roots` (empty = unrestricted).
 pub fn run_stdio_server_with_roots(roots: &[PathBuf]) -> io::Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
-    let mut out = stdout.lock();
 
-    for line in stdin.lock().lines() {
-        let line = line?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let req: Value = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(e) => {
-                let err = json!({
-                    "jsonrpc": "2.0",
-                    "id": Value::Null,
-                    "error": { "code": -32700, "message": format!("Parse error: {e}") }
-                });
-                writeln!(out, "{err}")?;
-                out.flush()?;
-                continue;
+    loop {
+        // Release stdin/stdout locks before dispatching tools so worker threads cannot deadlock.
+        let frame = {
+            let mut reader = stdin.lock();
+            read_bounded_line(&mut reader, MAX_FRAME_BYTES)?
+        };
+        let Some(frame) = frame else {
+            break;
+        };
+        let resp = match frame {
+            Err(len) => Some(json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32600, "message": format!("Request exceeds {MAX_FRAME_BYTES} bytes ({len} bytes)") }
+            })),
+            Ok(line) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    match serde_json::from_str::<Value>(trimmed) {
+                        Ok(req) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            handle_request_with_roots(&req, roots)
+                        }))
+                        .unwrap_or_else(|_| {
+                            Some(json!({
+                                "jsonrpc": "2.0",
+                                "id": req.get("id").cloned().unwrap_or(Value::Null),
+                                "error": { "code": -32603, "message": "internal tool panic recovered" }
+                            }))
+                        }),
+                        Err(e) => Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": Value::Null,
+                            "error": { "code": -32700, "message": format!("Parse error: {e}") }
+                        })),
+                    }
+                }
             }
         };
-        if let Some(resp) = handle_request_with_roots(&req, roots) {
+        if let Some(resp) = resp {
+            let mut out = stdout.lock();
             writeln!(out, "{resp}")?;
             out.flush()?;
         }
@@ -259,10 +334,12 @@ fn load_step_bytes_arg(args: &Value, roots: &[PathBuf]) -> std::result::Result<V
 fn load_script_text_arg(args: &Value, roots: &[PathBuf]) -> std::result::Result<String, String> {
     let input = req_str(args, "input")?;
     let trimmed = input.trim();
-    if !trimmed.contains('\n') {
+    if !trimmed.contains('\n') && crate::looks_like_file_path(trimmed) {
+        // Validate root containment before probing filesystem existence so paths outside `--root`
+        // never leak whether a file exists.
+        check_root(roots, trimmed, "input path")?;
         let p = Path::new(trimmed);
         if p.exists() && p.is_file() {
-            check_root(roots, trimmed, "input path")?;
             return std::fs::read_to_string(p)
                 .map_err(|e| format!("failed to read '{trimmed}': {e}"));
         }
@@ -285,7 +362,7 @@ fn tool_import_step(args: &Value, roots: &[PathBuf]) -> std::result::Result<Valu
     let parts: Vec<String> = imported.scene.part_names();
     let exported = if let Some(out_str) = opt_str(args, "out") {
         let view = opt_str(args, "view").unwrap_or("iso");
-        let size = args.get("size").and_then(|v| v.as_u64()).unwrap_or(512) as usize;
+        let size = parse_render_size(args)?;
         let written = export_scene_to_path(&imported.scene, Path::new(out_str), view, size)
             .map_err(|e| e.to_string())?;
         Some(json!({ "out": out_str, "bytes": written }))
@@ -388,7 +465,7 @@ fn tool_params(args: &Value, roots: &[PathBuf]) -> std::result::Result<Value, St
     let parts: Vec<String> = eval_res.scene.part_names();
     let exported = if let Some(out_str) = out_opt {
         let view = opt_str(args, "view").unwrap_or("iso");
-        let size = args.get("size").and_then(|v| v.as_u64()).unwrap_or(512) as usize;
+        let size = parse_render_size(args)?;
         let written = export_scene_to_path(&eval_res.scene, Path::new(out_str), view, size)
             .map_err(|e| e.to_string())?;
         Some(json!({ "out": out_str, "bytes": written }))

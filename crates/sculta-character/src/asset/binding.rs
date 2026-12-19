@@ -4,7 +4,7 @@ use super::{array, index, label, vector, Asset, Result};
 use glam::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -111,8 +111,45 @@ impl Weights {
             out.j[k] = i as u16;
         }
         let total: f32 = out.w.iter().sum();
-        for w in &mut out.w {
-            *w /= total;
+        if total > 0.0 && total.is_finite() {
+            for w in &mut out.w {
+                *w /= total;
+            }
+        } else {
+            out.j = [0; 4];
+            out.w = [1.0, 0.0, 0.0, 0.0];
+        }
+        out
+    }
+    fn best_sparse(scores: &mut [f32], touched: &mut Vec<usize>) -> Self {
+        let mut out = Self {
+            j: [0; 4],
+            w: [0.; 4],
+        };
+        for &i in touched.iter() {
+            let v = scores[i];
+            scores[i] = 0.0;
+            if v <= out.w[3] {
+                continue;
+            }
+            let mut k = 3;
+            while k > 0 && v > out.w[k - 1] {
+                out.w[k] = out.w[k - 1];
+                out.j[k] = out.j[k - 1];
+                k -= 1;
+            }
+            out.w[k] = v;
+            out.j[k] = i as u16;
+        }
+        touched.clear();
+        let total: f32 = out.w.iter().sum();
+        if total > 0.0 && total.is_finite() {
+            for w in &mut out.w {
+                *w /= total;
+            }
+        } else {
+            out.j = [0; 4];
+            out.w = [1.0, 0.0, 0.0, 0.0];
         }
         out
     }
@@ -121,17 +158,31 @@ impl Weights {
             scores[j as usize] += scale * w;
         }
     }
+    fn add_sparse(&self, scale: f32, scores: &mut [f32], touched: &mut Vec<usize>) {
+        for (&j, w) in self.j.iter().zip(self.w) {
+            if w <= 0.0 {
+                continue;
+            }
+            let idx = j as usize;
+            if scores[idx] == 0.0 {
+                touched.push(idx);
+            }
+            scores[idx] += scale * w;
+        }
+    }
 }
 
 fn weights(
     points: &[Vec3],
-    edges: &[Vec<usize>],
+    edge_offsets: &[usize],
+    edge_neighbors: &[usize],
     bones: &[Vec3],
     parents: &[usize],
     size: f32,
     iterations: usize,
 ) -> Vec<Weights> {
     let mut scores = vec![0.0f32; bones.len()];
+    let mut touched: Vec<usize> = Vec::with_capacity(16);
     let mut segments = Vec::new();
     // A joint drives its outgoing segments. A terminal joint gets a short
     // extension along its incoming direction. The root is a motion pivot.
@@ -159,20 +210,22 @@ fn weights(
             Weights::best(&scores)
         })
         .collect();
+    scores.fill(0.0);
     let mut current = seeds.clone();
     let mut next = current.clone();
+    let n_pts = points.len();
     for _ in 0..iterations {
-        for (i, adj) in edges.iter().enumerate() {
+        for i in 0..n_pts {
+            let adj = &edge_neighbors[edge_offsets[i]..edge_offsets[i + 1]];
             if adj.is_empty() {
                 continue;
             }
-            scores.fill(0.);
-            seeds[i].add(0.22, &mut scores);
+            seeds[i].add_sparse(0.22, &mut scores, &mut touched);
             let factor = 0.78 / adj.len() as f32;
             for &other in adj {
-                current[other].add(factor, &mut scores);
+                current[other].add_sparse(factor, &mut scores, &mut touched);
             }
-            next[i] = Weights::best(&scores);
+            next[i] = Weights::best_sparse(&mut scores, &mut touched);
         }
         std::mem::swap(&mut next, &mut current);
     }
@@ -246,9 +299,10 @@ pub(super) fn fit(model: &mut Asset, mut rig: Rig) -> Result<Value> {
         }
     }
     let mut points = vec![];
-    let mut seen = HashMap::new();
+    let mut seen: sculta_core::fast_hash::FastMap<[u32; 3], usize> =
+        sculta_core::fast_hash::FastMap::default();
     let mut parts = vec![];
-    let mut edges: Vec<Vec<usize>> = vec![];
+    let mut raw_edges: Vec<(usize, usize)> = vec![];
     let mut lo = Vec3::splat(f32::INFINITY);
     let mut hi = -lo;
     let mut total = 0;
@@ -259,11 +313,13 @@ pub(super) fn fit(model: &mut Asset, mut rig: Rig) -> Result<Value> {
                 return Err("refusing to replace skin weights".into());
             }
             let xyz = model.read_floats(&a["POSITION"], "VEC3", 3)?;
-            total += xyz.len() / 3;
+            let prim_verts = xyz.len() / 3;
+            total += prim_verts;
             if total > 1_000_000 {
                 return Err("at most one million vertices per fit".into());
             }
-            let mut ids = vec![];
+            seen.reserve(prim_verts);
+            let mut ids = Vec::with_capacity(prim_verts);
             for row in xyz.as_chunks::<3>().0 {
                 let pos = vector([row[0], row[1], row[2]])?;
                 lo = lo.min(pos);
@@ -275,7 +331,6 @@ pub(super) fn fit(model: &mut Asset, mut rig: Rig) -> Result<Value> {
                     )
                     .or_insert_with(|| {
                         points.push(pos);
-                        edges.push(vec![]);
                         points.len() - 1
                     });
                 ids.push(*id);
@@ -284,8 +339,8 @@ pub(super) fn fit(model: &mut Asset, mut rig: Rig) -> Result<Value> {
                 for j in 0..3 {
                     let (a, b) = (ids[tri[j]], ids[tri[(j + 1) % 3]]);
                     if a != b {
-                        edges[a].push(b);
-                        edges[b].push(a);
+                        raw_edges.push((a, b));
+                        raw_edges.push((b, a));
                     }
                 }
             }
@@ -296,10 +351,41 @@ pub(super) fn fit(model: &mut Asset, mut rig: Rig) -> Result<Value> {
     if !size.is_finite() || size.max_element() < 1e-5 {
         return Err("empty or collapsed mesh".into());
     }
-    for list in &mut edges {
-        list.sort_unstable();
-        list.dedup();
+    // Build flat CSR vertex-neighbor adjacency (eliminates up to 1M per-vertex Vec allocations).
+    let n_pts = points.len();
+    let mut edge_offsets = vec![0usize; n_pts + 1];
+    for &(a, _) in &raw_edges {
+        edge_offsets[a + 1] += 1;
     }
+    for i in 0..n_pts {
+        edge_offsets[i + 1] += edge_offsets[i];
+    }
+    let mut edge_neighbors = vec![0usize; edge_offsets[n_pts]];
+    let mut write_pos = edge_offsets[..n_pts].to_vec();
+    for (a, b) in raw_edges {
+        edge_neighbors[write_pos[a]] = b;
+        write_pos[a] += 1;
+    }
+    // Deduplicate each vertex's neighbor slice in place and compact CSR.
+    let mut compact_offsets = Vec::with_capacity(n_pts + 1);
+    compact_offsets.push(0);
+    let mut out_len = 0usize;
+    for i in 0..n_pts {
+        let start = edge_offsets[i];
+        let end = edge_offsets[i + 1];
+        edge_neighbors[start..end].sort_unstable();
+        let mut prev = usize::MAX;
+        for idx in start..end {
+            let nb = edge_neighbors[idx];
+            if nb != prev {
+                edge_neighbors[out_len] = nb;
+                out_len += 1;
+                prev = nb;
+            }
+        }
+        compact_offsets.push(out_len);
+    }
+    edge_neighbors.truncate(out_len);
     let mut names = BTreeMap::new();
     let mut parents = vec![];
     let mut bones = vec![];
@@ -356,7 +442,8 @@ pub(super) fn fit(model: &mut Asset, mut rig: Rig) -> Result<Value> {
     }
     let w = weights(
         &points,
-        &edges,
+        &compact_offsets,
+        &edge_neighbors,
         &bones,
         &parents,
         size.max_element(),

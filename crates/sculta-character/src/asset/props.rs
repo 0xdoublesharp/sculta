@@ -480,17 +480,79 @@ pub fn prop_batch(args: Value, roots: &[PathBuf]) -> Result<Value> {
     {
         return Err("nested prop output paths".into());
     }
-    let mut reports = vec![];
+    let mut reports = Vec::with_capacity(jobs.len());
     let mut writes = vec![];
-    for (job, key, files) in jobs {
-        let mut report = prepare(&job, &key, files.as_ref(), &mut writes)
-            .map_err(|e| format!("{}: {e}", job.name))?;
-        if writes.iter().map(|(_, bytes)| bytes.len()).sum::<usize>() > MAX_BYTES {
+    let workers = {
+        let avail = std::thread::available_parallelism().map_or(1, usize::from);
+        let limit = std::env::var("SCULTA_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+            .map_or(avail.min(8), |n| n.min(64));
+        limit.min(jobs.len())
+    };
+    type PropOutcome = Result<(Value, Vec<(String, Vec<u8>)>)>;
+    let outcomes: Vec<PropOutcome> = if workers > 1 {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let next = AtomicUsize::new(0);
+        let jobs_ref = &jobs;
+        let mut slots: Vec<Option<PropOutcome>> = (0..jobs.len()).map(|_| None).collect();
+        std::thread::scope(|s| {
+            let worker = || {
+                let mut done = Vec::new();
+                loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    if idx >= jobs_ref.len() {
+                        break;
+                    }
+                    let (job, key, files) = &jobs_ref[idx];
+                    let mut job_writes = Vec::new();
+                    let res = prepare(job, key, files.as_ref(), &mut job_writes)
+                        .map(|mut report| {
+                            if let Some(p) = files {
+                                report["outputs"] = json!({"models":p.models,"manifest":p.manifest});
+                            }
+                            (report, job_writes)
+                        })
+                        .map_err(|e| format!("{}: {e}", job.name));
+                    done.push((idx, res));
+                }
+                done
+            };
+            let handles: Vec<_> = (1..workers).map(|_| s.spawn(worker)).collect();
+            let mut all = worker();
+            for h in handles {
+                all.extend(h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)));
+            }
+            for (idx, res) in all {
+                slots[idx] = Some(res);
+            }
+        });
+        slots
+            .into_iter()
+            .map(|s| s.expect("every prop job was processed"))
+            .collect()
+    } else {
+        jobs.iter()
+            .map(|(job, key, files)| {
+                let mut job_writes = Vec::new();
+                let mut report = prepare(job, key, files.as_ref(), &mut job_writes)
+                    .map_err(|e| format!("{}: {e}", job.name))?;
+                if let Some(p) = files {
+                    report["outputs"] = json!({"models":p.models,"manifest":p.manifest});
+                }
+                Ok((report, job_writes))
+            })
+            .collect()
+    };
+    let mut total_bytes = 0usize;
+    for outcome in outcomes {
+        let (report, job_writes) = outcome?;
+        total_bytes = total_bytes.saturating_add(job_writes.iter().map(|(_, b)| b.len()).sum());
+        if total_bytes > MAX_BYTES {
             return Err("split prop batches exceeding 256 MiB".into());
         }
-        if let Some(p) = files {
-            report["outputs"] = json!({"models":p.models,"manifest":p.manifest});
-        }
+        writes.extend(job_writes);
         reports.push(report);
     }
     for (path, bytes) in writes {

@@ -301,7 +301,13 @@ impl LoadedInput {
             }
             LoadedGeometry::Scene(s) => {
                 let merged = merge_scene_for_heatmap(s);
-                let mut res = auto_orient(&merged, printer, material, opts)?;
+                let multi_part = s.part_names().len() >= 2;
+                let mut orient_opts = opts.clone();
+                if multi_part {
+                    // `audit_scene` below replaces `res.report` with a full multi-part audit.
+                    orient_opts.skip_wall_thickness = true;
+                }
+                let mut res = auto_orient(&merged, printer, material, &orient_opts)?;
                 let shift = compute_orient_shift(&merged, &res.best.rotation_matrix, printer, opts);
                 let oriented_scene = s.map_world_vertices(|point| {
                     apply_mat3(&res.best.rotation_matrix, point) + shift
@@ -331,7 +337,15 @@ impl LoadedInput {
         let ext_low = ext.trim_start_matches('.').to_ascii_lowercase();
         match ext_low.as_str() {
             "3mf" => self.export_3mf(printer, material, opts_3mf),
-            "step" | "stp" => export_step_mm_bytes(&self.to_merged_mesh()),
+            "step" | "stp" => match &self.geometry {
+                LoadedGeometry::Scene(s) if s.placed_nodes().nth(1).is_some() => {
+                    let mut sc = s.clone();
+                    sc.unit = Unit::Millimeter;
+                    sc.export_scene_bytes("step")
+                        .map_err(|e| PrintError::Export(e.to_string()))
+                }
+                _ => export_step_mm_bytes(&self.to_merged_mesh()),
+            },
             "stl" | "obj" => export_mesh_bytes(&self.to_merged_mesh(), &ext_low).map_err(PrintError::Export),
             "glb" => match &self.geometry {
                 LoadedGeometry::Scene(s) if s.placed_nodes().nth(1).is_some() => {

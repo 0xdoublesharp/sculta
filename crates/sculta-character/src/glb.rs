@@ -255,16 +255,18 @@ impl Prepared {
             let mut attrs = json!({"POSITION":pos,"NORMAL":normal,"JOINTS_0":joints,"WEIGHTS_0":weights,"COLOR_0":col});
             let mut material = 0;
             if g.charts.is_empty() {
-                let [r, g, b] = crate::rgb(verts[0].color.resolve(&model.palette)).map(|s| {
-                    if s <= 0.04045 {
-                        s / 12.92
-                    } else {
-                        ((s + 0.055) / 1.055).powf(2.4)
-                    }
-                });
+                if let Some(first) = verts.first() {
+                    let [r, g, b] = crate::rgb(first.color.resolve(&model.palette)).map(|s| {
+                        if s <= 0.04045 {
+                            s / 12.92
+                        } else {
+                            ((s + 0.055) / 1.055).powf(2.4)
+                        }
+                    });
 
-                material = materials.len();
-                materials.push(json!({"pbrMetallicRoughness":{"baseColorFactor":[r,g,b,1.],"metallicFactor":0,"roughnessFactor":0.68}}));
+                    material = materials.len();
+                    materials.push(json!({"pbrMetallicRoughness":{"baseColorFactor":[r,g,b,1.],"metallicFactor":0,"roughnessFactor":0.68}}));
+                }
             } else if model.recipe.texture == TextureMode::Palette {
                 attrs["TEXCOORD_0"] = json!(buf.palette_uvs(g, first_swatch, side));
                 first_swatch += g.charts.len();

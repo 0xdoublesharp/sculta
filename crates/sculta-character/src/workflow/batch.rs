@@ -57,19 +57,42 @@ pub fn batch(args: Value, roots: &[PathBuf]) -> Result<Value, String> {
     let cpus = thread::available_parallelism().map_or(1, usize::from);
     let limit = std::env::var("COMPUTE_JOBS")
         .ok()
+        .or_else(|| std::env::var("SCULTA_THREADS").ok())
         .and_then(|n| n.parse::<usize>().ok())
-        .unwrap_or(cpus);
+        .unwrap_or_else(|| cpus.min(8));
     let workers = requested.min(cpus).min(limit.max(1)).min(count);
+    // Group jobs with matching base body geometry so adjacent variants stay on the same worker
+    // and maximize `Session::revised()` cache reuse, while scattering results back by original index.
+    let mut order: Vec<usize> = (0..count).collect();
+    order.sort_by(|&a, &b| {
+        let ra = &jobs[a].recipe;
+        let rb = &jobs[b].recipe;
+        (
+            ra.detail as u8,
+            ra.height.to_bits(),
+            ra.build.to_bits(),
+            ra.head_scale.to_bits(),
+            a,
+        )
+            .cmp(&(
+                rb.detail as u8,
+                rb.height.to_bits(),
+                rb.build.to_bits(),
+                rb.head_scale.to_bits(),
+                b,
+            ))
+    });
+    let chunk_size = count.div_ceil(workers);
     let mut results = vec![Value::Null; count];
     thread::scope(|scope| -> Result<(), String> {
         let mut handles = vec![];
-        for first in 0..workers {
+        for chunk in order.chunks(chunk_size) {
             let jobs = &jobs;
             let handle = thread::Builder::new()
                 .spawn_scoped(scope, move || {
                     let mut previous: Option<Session> = None;
-                    let mut done = vec![];
-                    for i in (first..count).step_by(workers) {
+                    let mut done = Vec::with_capacity(chunk.len());
+                    for &i in chunk {
                         let req = &jobs[i];
                         let next = match &previous {
                             Some(s) => s.revised(req.recipe.clone()),

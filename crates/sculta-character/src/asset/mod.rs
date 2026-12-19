@@ -95,7 +95,8 @@ fn pipe_scene(pipe: &str) -> Result<sculta_core::Scene> {
     let mut scene = sculta_core::Scene::new();
     scene.allow_fs_import = false;
     scene.strict_manifold = true;
-    let result = sculta_lang::eval_script(&mut scene, sculta_lang::Dialect::Pipe, pipe)?;
+    let result = sculta_lang::eval_script_quiet(&mut scene, sculta_lang::Dialect::Pipe, pipe)
+        .map_err(|e| e.to_string())?;
     if result.boolean_approximate {
         return Err("expected exact geometry".into());
     }
@@ -103,17 +104,22 @@ fn pipe_scene(pipe: &str) -> Result<sculta_core::Scene> {
 }
 
 fn atomic_write(roots: &[PathBuf], path: &str, bytes: &[u8]) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
     check_inside_roots(roots, path, "asset output")?;
     let p = Path::new(path);
     if let Some(dir) = p.parent().filter(|s| !s.as_os_str().is_empty()) {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     check_inside_roots(roots, path, "asset output")?;
-    // Atomic replacement also protects an input with hard-linked aliases.
+    // Atomic replacement also protects an input with hard-linked aliases; the monotonic sequence
+    // number avoids collisions across parallel worker threads or PID reuse after SIGKILL.
+    let seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
     let tmp = p.with_extension(format!(
-        "{}.{}.part",
+        "{}.{}.{}.part",
         p.extension().and_then(|s| s.to_str()).unwrap_or("asset"),
-        std::process::id()
+        std::process::id(),
+        seq
     ));
     let mut file = fs::File::create_new(&tmp).map_err(|e| e.to_string())?;
     use std::io::Write;

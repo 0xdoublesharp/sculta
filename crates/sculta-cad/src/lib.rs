@@ -127,6 +127,24 @@ pub fn load_cad_path_or_inline(input: &str) -> Result<LoadedCadInput> {
     load_cad_path_or_inline_with_roots(input, &[])
 }
 
+pub(crate) fn looks_like_file_path(trimmed: &str) -> bool {
+    if trimmed.is_empty()
+        || trimmed.contains('\n')
+        || trimmed.contains('=')
+        || trimmed.contains('|')
+        || trimmed.starts_with("ISO-10303-21;")
+    {
+        return false;
+    }
+    let p = Path::new(trimmed);
+    p.is_absolute()
+        || trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || p.extension().is_some()
+}
+
 /// Like [`load_cad_path_or_inline`], but file inputs and `load()` inside scripts must be under
 /// `roots` (empty = unrestricted).
 pub fn load_cad_path_or_inline_with_roots(
@@ -137,15 +155,20 @@ pub fn load_cad_path_or_inline_with_roots(
     if trimmed.is_empty() {
         return Err(CadError::InvalidGeometry("empty input".into()));
     }
-    if !trimmed.contains('\n') {
-        let p = Path::new(trimmed);
-        if p.exists() && p.is_file() {
-            return load_cad_path_with_roots(p, roots);
-        }
-    }
     if trimmed.starts_with("ISO-10303-21;") {
         let imported = import_step_bytes(trimmed.as_bytes())?;
         return Ok(LoadedCadInput::Scene(imported.scene));
+    }
+    if looks_like_file_path(trimmed) {
+        let p = Path::new(trimmed);
+        // Validate root containment before touching the filesystem when roots are configured.
+        if !roots.is_empty() {
+            sculta_core::fs_roots::check_inside_roots(roots, trimmed, "input path")
+                .map_err(CadError::InvalidGeometry)?;
+        }
+        if p.exists() && p.is_file() {
+            return load_cad_path_with_roots(p, roots);
+        }
     }
     eval_sculta_scene(trimmed, roots)
 }

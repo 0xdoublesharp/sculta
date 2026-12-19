@@ -11,7 +11,9 @@
 //!   POST /v1/process                          -> Direct asset processor (import -> scale/center_z0/decimate -> export; optional `unit`)
 
 use sculta_core::{MeshInvariants, Scene};
-use sculta_lang::{eval_script, spec_topic, Dialect, SPEC_COMPACT, SPEC_PIPE, SPEC_PIPE_GBNF};
+use sculta_lang::{
+    eval_script, eval_script_quiet, spec_topic, Dialect, SPEC_COMPACT, SPEC_PIPE, SPEC_PIPE_GBNF,
+};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -24,6 +26,7 @@ use std::time::{Duration, Instant};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024; // 16 MB request cap
 const MAX_HEADER_LINE_BYTES: usize = 16 * 1024; // 16 KB per HTTP request/header line
+const MAX_RENDER_SIZE: usize = 4096; // Cap PNG render dimensions against OOM DoS
 const REQUEST_READ_DEADLINE: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -241,6 +244,13 @@ fn handle_eval(body: &[u8]) -> HttpResponse {
         .trim_start_matches('.')
         .to_lowercase();
     let size = req.get("size").and_then(|v| v.as_u64()).unwrap_or(512) as usize;
+    if format == "png" && !(1..=MAX_RENDER_SIZE).contains(&size) {
+        return HttpResponse::json(
+            400,
+            "Bad Request",
+            json!({ "ok": false, "error": format!("'size' must be between 1 and {MAX_RENDER_SIZE}, got {size}") }),
+        );
+    }
     let part = req.get("part").and_then(|v| v.as_str());
 
     let mut scene = Scene::new();
@@ -272,18 +282,17 @@ fn handle_eval(body: &[u8]) -> HttpResponse {
         }
     }
 
-    let obs = match eval_script(&mut scene, dialect, code) {
-        Ok(o) => o,
-        Err(e) => return HttpResponse::json(422, "Unprocessable Entity", json!({ "ok": false, "error": e })),
-    };
-    let ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-    if format == "text" {
-        let mut resp = HttpResponse::text(200, "OK", obs.text);
-        resp.headers.push(("X-Sculta-Exec-Ms".into(), format!("{ms:.2}")));
-        return resp;
-    }
-    if format == "json" {
+    if format == "text" || format == "json" {
+        let obs = match eval_script(&mut scene, dialect, code) {
+            Ok(o) => o,
+            Err(e) => return HttpResponse::json(422, "Unprocessable Entity", json!({ "ok": false, "error": e })),
+        };
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if format == "text" {
+            let mut resp = HttpResponse::text(200, "OK", obs.text);
+            resp.headers.push(("X-Sculta-Exec-Ms".into(), format!("{ms:.2}")));
+            return resp;
+        }
         let mut resp = HttpResponse::json(
             200,
             "OK",
@@ -301,14 +310,18 @@ fn handle_eval(body: &[u8]) -> HttpResponse {
         return resp;
     }
 
-    if obs.boolean_approximate {
+    let quiet = match eval_script_quiet(&mut scene, dialect, code) {
+        Ok(q) => q,
+        Err(e) => return HttpResponse::json(422, "Unprocessable Entity", json!({ "ok": false, "error": e.to_string() })),
+    };
+    if quiet.boolean_approximate {
         return HttpResponse::json(
             422,
             "Unprocessable Entity",
             json!({
                 "ok": false,
                 "error": "SCULTA_BOOLEAN_APPROXIMATE: request format=json to review the shifted Boolean before exporting",
-                "warnings": obs.warnings,
+                "warnings": quiet.warnings,
             }),
         );
     }
@@ -316,7 +329,17 @@ fn handle_eval(body: &[u8]) -> HttpResponse {
         Ok(m) => m,
         Err(e) => return HttpResponse::json(422, "Unprocessable Entity", json!({ "ok": false, "error": e.to_string() })),
     };
-    let inv = MeshInvariants::compute(&mesh);
+    let inv = part
+        .and_then(|name| scene.get_invariants(name).ok().cloned())
+        .or_else(|| {
+            let names = scene.part_names();
+            if names.len() == 1 {
+                scene.get_invariants(&names[0]).ok().cloned()
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| MeshInvariants::compute(&mesh));
     let out_bytes = match format.as_str() {
         "png" => sculta_core::render::render_quad_png_bytes(&mesh, size),
         "svg" => sculta_core::render::render_blueprint_svg_string_with_unit(&mesh, part.unwrap_or("SCULTA PART"), scene.unit)
@@ -358,6 +381,13 @@ fn handle_process(body: &[u8]) -> HttpResponse {
         .trim_start_matches('.')
         .to_lowercase();
     let size = req.get("size").and_then(|v| v.as_u64()).unwrap_or(512) as usize;
+    if out_fmt == "png" && !(1..=MAX_RENDER_SIZE).contains(&size) {
+        return HttpResponse::json(
+            400,
+            "Bad Request",
+            json!({ "ok": false, "error": format!("'size' must be between 1 and {MAX_RENDER_SIZE}, got {size}") }),
+        );
+    }
 
     let raw = match base64_decode(b64) {
         Ok(b) => b,
@@ -475,28 +505,27 @@ fn apply_remaining_deadline(reader: &mut BufReader<TcpStream>, deadline: Instant
     }
 }
 
-fn handle_connection(mut stream: TcpStream, workers: usize) {
+fn handle_connection(stream: TcpStream, workers: usize) {
     let deadline = Instant::now() + REQUEST_READ_DEADLINE;
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(REQUEST_READ_DEADLINE));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
 
-    let mut reader = BufReader::new(match stream.try_clone() {
-        Ok(s) => s,
-        Err(_) => return,
-    });
+    let mut reader = BufReader::new(stream);
 
     let mut req_line = String::new();
     match read_line_limited(&mut reader, &mut req_line, MAX_HEADER_LINE_BYTES) {
         Ok(0) => return,
         Ok(_) => {}
         Err(err) => {
-            send_read_line_error(err, false, &mut stream);
+            send_read_line_error(err, false, reader.get_mut());
             return;
         }
     }
     let parts: Vec<&str> = req_line.split_whitespace().collect();
     if parts.len() < 2 {
-        HttpResponse::json(400, "Bad Request", json!({ "error": "malformed HTTP request" })).write_to(&mut stream);
+        HttpResponse::json(400, "Bad Request", json!({ "error": "malformed HTTP request" }))
+            .write_to(reader.get_mut());
         return;
     }
     let method = parts[0];
@@ -507,7 +536,7 @@ fn handle_connection(mut stream: TcpStream, workers: usize) {
     let mut header_lines = 0usize;
     loop {
         if !apply_remaining_deadline(&mut reader, deadline) {
-            send_read_line_error(ReadLineError::TimedOut, true, &mut stream);
+            send_read_line_error(ReadLineError::TimedOut, true, reader.get_mut());
             return;
         }
         let mut line = String::new();
@@ -515,7 +544,7 @@ fn handle_connection(mut stream: TcpStream, workers: usize) {
             Ok(0) => break,
             Ok(_) => {}
             Err(err) => {
-                send_read_line_error(err, true, &mut stream);
+                send_read_line_error(err, true, reader.get_mut());
                 return;
             }
         }
@@ -525,14 +554,16 @@ fn handle_connection(mut stream: TcpStream, workers: usize) {
         }
         header_lines += 1;
         if header_lines > 128 {
-            HttpResponse::json(431, "Request Header Fields Too Large", json!({ "error": "too many headers" })).write_to(&mut stream);
+            HttpResponse::json(431, "Request Header Fields Too Large", json!({ "error": "too many headers" }))
+                .write_to(reader.get_mut());
             return;
         }
         if let Some((k, v)) = trimmed.split_once(':') {
             headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
         }
         if headers.len() > 64 {
-            HttpResponse::json(431, "Request Header Fields Too Large", json!({ "error": "too many headers" })).write_to(&mut stream);
+            HttpResponse::json(431, "Request Header Fields Too Large", json!({ "error": "too many headers" }))
+                .write_to(reader.get_mut());
             return;
         }
     }
@@ -541,7 +572,8 @@ fn handle_connection(mut stream: TcpStream, workers: usize) {
         .get("transfer-encoding")
         .is_some_and(|te| te.to_ascii_lowercase().contains("chunked"))
     {
-        HttpResponse::json(501, "Not Implemented", json!({ "error": "chunked transfer-encoding not supported; send Content-Length" })).write_to(&mut stream);
+        HttpResponse::json(501, "Not Implemented", json!({ "error": "chunked transfer-encoding not supported; send Content-Length" }))
+            .write_to(reader.get_mut());
         return;
     }
 
@@ -551,56 +583,62 @@ fn handle_connection(mut stream: TcpStream, workers: usize) {
             Ok(n) => n,
             Err(_) => {
                 HttpResponse::json(400, "Bad Request", json!({ "error": "invalid Content-Length header" }))
-                    .write_to(&mut stream);
+                    .write_to(reader.get_mut());
                 return;
             }
         },
     };
     if content_len > MAX_BODY_BYTES {
-        HttpResponse::json(413, "Payload Too Large", json!({ "error": format!("payload exceeds {MAX_BODY_BYTES} bytes") })).write_to(&mut stream);
+        HttpResponse::json(413, "Payload Too Large", json!({ "error": format!("payload exceeds {MAX_BODY_BYTES} bytes") }))
+            .write_to(reader.get_mut());
         return;
     }
     if content_len > 0
         && headers
             .get("expect")
             .is_some_and(|e| e.eq_ignore_ascii_case("100-continue"))
-        && (stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() || stream.flush().is_err())
     {
-        return;
+        let s = reader.get_mut();
+        if s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() || s.flush().is_err() {
+            return;
+        }
     }
-    let mut body = vec![0u8; content_len];
+    // Grow incrementally rather than pre-allocating up to MAX_BODY_BYTES before bytes arrive.
+    let mut body = Vec::with_capacity(content_len.min(65_536));
     if content_len > 0 {
-        let mut read_total = 0usize;
-        while read_total < content_len {
+        let mut chunk = [0u8; 16_384];
+        while body.len() < content_len {
             if !apply_remaining_deadline(&mut reader, deadline) {
                 HttpResponse::json(408, "Request Timeout", json!({ "error": "request body read timeout" }))
-                    .write_to(&mut stream);
+                    .write_to(reader.get_mut());
                 return;
             }
-            match reader.read(&mut body[read_total..]) {
+            let want = (content_len - body.len()).min(chunk.len());
+            match reader.read(&mut chunk[..want]) {
                 Ok(0) => {
                     HttpResponse::json(400, "Bad Request", json!({ "error": "incomplete request body" }))
-                        .write_to(&mut stream);
+                        .write_to(reader.get_mut());
                     return;
                 }
-                Ok(n) => read_total += n,
+                Ok(n) => body.extend_from_slice(&chunk[..n]),
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e)
                     if e.kind() == std::io::ErrorKind::TimedOut
                         || e.kind() == std::io::ErrorKind::WouldBlock =>
                 {
                     HttpResponse::json(408, "Request Timeout", json!({ "error": "request body read timeout" }))
-                        .write_to(&mut stream);
+                        .write_to(reader.get_mut());
                     return;
                 }
                 Err(_) => {
                     HttpResponse::json(400, "Bad Request", json!({ "error": "incomplete request body" }))
-                        .write_to(&mut stream);
+                        .write_to(reader.get_mut());
                     return;
                 }
             }
         }
     }
+    let mut stream = reader.into_inner();
 
     let resp = catch_unwind(AssertUnwindSafe(|| match (method, path) {
         ("GET", "/health") => HttpResponse::json(200, "OK", json!({
@@ -649,7 +687,8 @@ fn handle_connection(mut stream: TcpStream, workers: usize) {
 }
 
 fn send_503(mut s: TcpStream, reason: &'static str) {
-    let _ = s.set_write_timeout(Some(Duration::from_millis(250)));
+    let _ = s.set_nodelay(true);
+    let _ = s.set_write_timeout(Some(Duration::from_millis(10)));
     let mut resp = HttpResponse::json(503, "Service Unavailable", json!({ "ok": false, "error": reason }));
     resp.headers.push(("Retry-After".to_string(), "1".to_string()));
     resp.write_to(&mut s);
@@ -853,5 +892,19 @@ mod tests {
         assert!(resp2.starts_with("HTTP/1.1 400 Bad Request\r\n"), "got: {resp2}");
 
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn render_size_bounds_enforced() {
+        for bad_size in [0u64, (MAX_RENDER_SIZE as u64) + 1] {
+            let body = serde_json::to_vec(&json!({
+                "code": "a = box(1,1,1)",
+                "format": "png",
+                "size": bad_size,
+            }))
+            .unwrap();
+            let resp = handle_eval(&body);
+            assert_eq!(resp.status, 400, "size={bad_size} should be rejected");
+        }
     }
 }

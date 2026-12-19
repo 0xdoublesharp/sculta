@@ -110,6 +110,74 @@ pub fn eval_script_with_unit(
     eval_script_with_unit_typed(scene, dialect, src, unit).map_err(|e| e.to_string())
 }
 
+/// Lightweight result returned by [`eval_script_with_unit_quiet`] for callers that discard
+/// formatted `Observation` text/diffs (binary HTTP export, `sculta lint`, batch asset pipelines).
+#[derive(Debug, Clone)]
+pub struct QuietEval {
+    pub elapsed_ms: f64,
+    pub warnings: Vec<String>,
+    pub boolean_approximate: bool,
+}
+
+/// Evaluate a script without snapshotting `invariants_map()` or running `Scene::observe()`.
+pub fn eval_script_quiet(
+    scene: &mut Scene,
+    dialect: Dialect,
+    src: &str,
+) -> Result<QuietEval, LangError> {
+    eval_script_with_unit_quiet(scene, dialect, src, None)
+}
+
+/// Unit-aware quiet evaluation matching [`eval_script_with_unit_typed`] transaction semantics
+/// without building an [`Observation`].
+pub fn eval_script_with_unit_quiet(
+    scene: &mut Scene,
+    dialect: Dialect,
+    src: &str,
+    unit: Option<sculta_core::Unit>,
+) -> Result<QuietEval, LangError> {
+    let src = src.strip_prefix('\u{feff}').unwrap_or(src);
+    #[cfg(not(target_arch = "wasm32"))]
+    let t0 = Instant::now();
+    scene.with_transaction(|sc| {
+        if let Some(unit) = unit {
+            sc.unit = unit;
+        }
+        sc.require_unperturbed_session()
+            .map_err(|e| LangError::from_scene("eval", e))?;
+        sc.take_notes();
+        sc.take_warnings();
+        let (_, events) = sculta_core::boolean::with_tool_nudge_report(|| match dialect {
+            Dialect::Pipe => pipeline::eval_pipe_inner(sc, src),
+            Dialect::Compact => compact::eval_compact_inner(sc, src).map_err(|e| {
+                if is_invariant_violation_err(&e) {
+                    LangError::InvariantViolation {
+                        context: String::new(),
+                        part: String::new(),
+                        reason: e,
+                    }
+                } else {
+                    LangError::Message(e)
+                }
+            }),
+        })?;
+        sc.accept_boolean_nudges("eval: nested Boolean", "scene", &events)
+            .map_err(|e| LangError::from_scene("eval", e))?;
+        Ok::<(), LangError>(())
+    })?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    #[cfg(target_arch = "wasm32")]
+    let elapsed_ms = 0.0;
+    scene.take_notes();
+    let warnings = scene.take_warnings();
+    Ok(QuietEval {
+        elapsed_ms,
+        warnings,
+        boolean_approximate: scene.is_boolean_approximate(),
+    })
+}
+
 /// Typed variant of [`eval_script_with_unit`] using `Scene::with_transaction`.
 pub fn eval_script_with_unit_typed(
     scene: &mut Scene,

@@ -2,7 +2,8 @@
 
 use sculta_core::{LintOptions, LintProfile, MeshInvariants, Scene, Unit};
 use sculta_lang::{
-    eval_script_typed, spec_topic, Dialect, SPEC_COMPACT, SPEC_PIPE, SPEC_PIPE_GBNF,
+    eval_script_quiet, eval_script_typed, spec_topic, Dialect, SPEC_COMPACT, SPEC_PIPE,
+    SPEC_PIPE_GBNF,
 };
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -615,6 +616,56 @@ fn main() {
     scene.export_settings = export_settings;
     if let Some(u) = unit {
         scene.unit = u;
+    }
+
+    if is_lint_cmd && out_paths.is_empty() && render_path.is_none() && draw_path.is_none() {
+        match eval_script_quiet(&mut scene, dialect, &src) {
+            Ok(quiet) => {
+                let mut opts = LintOptions::for_profile(lint_profile);
+                opts.include_raw_box = include_raw_box;
+                opts.contact_tolerance = contact_tolerance;
+                opts.report_disjoint = report_disjoint;
+                let rep = scene.lint(opts);
+                if as_json {
+                    let mut value =
+                        serde_json::to_value(&rep).expect("LintReport serialization is infallible");
+                    if let Some(obj) = value.as_object_mut() {
+                        obj.insert("warnings".into(), serde_json::json!(quiet.warnings));
+                        obj.insert(
+                            "boolean_approximate".into(),
+                            serde_json::json!(quiet.boolean_approximate),
+                        );
+                    }
+                    write_stdout_line(&value.to_string());
+                } else {
+                    write_stdout_line(&rep.full_text());
+                    for warning in &quiet.warnings {
+                        eprintln!("WARN: {warning}");
+                    }
+                }
+                if strict
+                    && scene
+                        .part_names()
+                        .iter()
+                        .any(|n| scene.get_invariants(n).is_ok_and(|i| !i.watertight))
+                {
+                    process::exit(3);
+                }
+                return;
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                if as_json {
+                    write_stdout_line(&serde_json::json!({ "ok": false, "error": msg }).to_string());
+                } else {
+                    eprintln!("ERR: {msg}");
+                }
+                if strict && e.is_invariant_violation() {
+                    process::exit(3);
+                }
+                process::exit(1);
+            }
+        }
     }
 
     match eval_script_typed(&mut scene, dialect, &src) {

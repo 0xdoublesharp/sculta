@@ -8,7 +8,7 @@
 use crate::{CadError, Result};
 use sculta_core::math::Vec3;
 use sculta_core::PolyMesh;
-use smallvec::smallvec;
+use smallvec::{smallvec, SmallVec};
 
 /// Tessellation controls for [`NurbsSurface::tessellate`].
 #[derive(Debug, Clone, Copy)]
@@ -276,31 +276,65 @@ impl NurbsSurface {
         let u_segs = opts.u_segs.clamp(2, 256);
         let v_segs = opts.v_segs.clamp(2, 256);
         let ((u0, u1), (v0, v1)) = self.domain();
+        let nu = self.ctrl_pts.len();
+        let nv = self.ctrl_pts[0].len();
+        let pu = self.degree_u;
+        let pv = self.degree_v;
+
+        // Precompute U and V basis functions once outside the nested grid loop (eliminates
+        // 2*(u_segs+1)*(v_segs+1) redundant Cox-de Boor evaluations & allocations).
+        let u_basis: Vec<(usize, SmallVec<[f64; 16]>)> = (0..=u_segs)
+            .map(|i| {
+                let u = (u0 + (u1 - u0) * (i as f64 / u_segs as f64)).clamp(u0, u1);
+                let span = find_knot_span(nu, pu, u, &self.knots_u);
+                (span, basis_only(span, u, pu, &self.knots_u))
+            })
+            .collect();
+        let v_basis: Vec<(usize, SmallVec<[f64; 16]>)> = (0..=v_segs)
+            .map(|j| {
+                let v = (v0 + (v1 - v0) * (j as f64 / v_segs as f64)).clamp(v0, v1);
+                let span = find_knot_span(nv, pv, v, &self.knots_v);
+                (span, basis_only(span, v, pv, &self.knots_v))
+            })
+            .collect();
 
         let mut m = PolyMesh::new();
-        let mut grid = vec![vec![0usize; v_segs + 1]; u_segs + 1];
-        for (i, row) in grid.iter_mut().enumerate() {
-            let u = u0 + (u1 - u0) * (i as f64 / u_segs as f64);
-            for (j, slot) in row.iter_mut().enumerate() {
-                let v = v0 + (v1 - v0) * (j as f64 / v_segs as f64);
-                let p = self.eval_point(u, v);
+        m.verts.reserve((u_segs + 1) * (v_segs + 1));
+        m.faces.reserve(u_segs * v_segs);
+        let stride = v_segs + 1;
+        let mut grid = vec![0usize; (u_segs + 1) * stride];
+        for (i, (span_u, bu)) in u_basis.iter().enumerate() {
+            let row_off = i * stride;
+            for (j, (span_v, bv)) in v_basis.iter().enumerate() {
+                let mut a = Vec3::ZERO;
+                let mut w = 0.0;
+                for iu in 0..=pu {
+                    let ci = span_u - pu + iu;
+                    let bu_i = bu[iu];
+                    let row_w = &self.weights[ci];
+                    let row_p = &self.ctrl_pts[ci];
+                    for iv in 0..=pv {
+                        let cj = span_v - pv + iv;
+                        let b_uv = bu_i * bv[iv] * row_w[cj];
+                        a += row_p[cj] * b_uv;
+                        w += b_uv;
+                    }
+                }
+                let p = if w.abs() > 1e-15 { a * (1.0 / w) } else { a };
                 if !p.is_finite() {
                     return Err(CadError::Nurbs(
                         "non-finite point encountered during NURBS tessellation".into(),
                     ));
                 }
-                *slot = m.add_vert(p);
+                grid[row_off + j] = m.add_vert(p);
             }
         }
         for i in 0..u_segs {
+            let r0 = i * stride;
+            let r1 = (i + 1) * stride;
             for j in 0..v_segs {
                 m.add_face(
-                    smallvec![
-                        grid[i][j],
-                        grid[i + 1][j],
-                        grid[i + 1][j + 1],
-                        grid[i][j + 1]
-                    ],
+                    smallvec![grid[r0 + j], grid[r1 + j], grid[r1 + j + 1], grid[r0 + j + 1]],
                     opts.op_id,
                     Some("nurbs"),
                 );
@@ -310,13 +344,25 @@ impl NurbsSurface {
     }
 }
 
+const MAX_EXPANDED_KNOTS: usize = 65_536;
+
 fn expand_step_knots(mults: &[usize], unique: &[f64]) -> Result<Vec<f64>> {
     if mults.len() != unique.len() || mults.is_empty() {
         return Err(CadError::Nurbs(
             "STEP knot multiplicities and knot values must be non-empty with equal length".into(),
         ));
     }
-    let total: usize = mults.iter().sum();
+    let total = mults.iter().try_fold(0usize, |acc, &m| {
+        let next = acc.checked_add(m).ok_or_else(|| {
+            CadError::Nurbs("STEP knot multiplicity sum overflowed".into())
+        })?;
+        if next > MAX_EXPANDED_KNOTS {
+            return Err(CadError::Nurbs(format!(
+                "STEP knot vector exceeds {MAX_EXPANDED_KNOTS} expanded knots"
+            )));
+        }
+        Ok(next)
+    })?;
     let mut out = Vec::with_capacity(total);
     for (&m, &k) in mults.iter().zip(unique.iter()) {
         for _ in 0..m {
@@ -367,53 +413,94 @@ fn find_knot_span(n_ctrl: usize, p: usize, u: f64, knots: &[f64]) -> usize {
     mid
 }
 
+/// Piegl & Tiller Algorithm A2.2: non-vanishing basis functions `N_{i-p..i,p}(u)` with inline
+/// stack storage for typical CAD degrees (`p <= 15`).
+fn basis_only(span: usize, u: f64, p: usize, knots: &[f64]) -> SmallVec<[f64; 16]> {
+    let mut n: SmallVec<[f64; 16]> = smallvec![0.0; p + 1];
+    let mut left: SmallVec<[f64; 16]> = smallvec![0.0; p + 1];
+    let mut right: SmallVec<[f64; 16]> = smallvec![0.0; p + 1];
+    n[0] = 1.0;
+    for j in 1..=p {
+        left[j] = u - knots[span + 1 - j];
+        right[j] = knots[span + j] - u;
+        let mut saved = 0.0;
+        for r in 0..j {
+            let denom = right[r + 1] + left[j - r];
+            let temp = if denom.abs() > 1e-15 { n[r] / denom } else { 0.0 };
+            n[r] = saved + right[r + 1] * temp;
+            saved = left[j - r] * temp;
+        }
+        n[j] = saved;
+    }
+    n
+}
+
 /// Piegl & Tiller Algorithm A2.3 (orders 0 and 1): non-vanishing basis functions `N_{i-p..i,p}(u)`
 /// and their first derivatives `N'_{i-p..i,p}(u)`.
-fn basis_and_first_deriv(span: usize, u: f64, p: usize, knots: &[f64]) -> (Vec<f64>, Vec<f64>) {
-    let mut ndu = vec![vec![0.0; p + 1]; p + 1];
-    let mut left = vec![0.0; p + 1];
-    let mut right = vec![0.0; p + 1];
-    ndu[0][0] = 1.0;
+fn basis_and_first_deriv(
+    span: usize,
+    u: f64,
+    p: usize,
+    knots: &[f64],
+) -> (SmallVec<[f64; 16]>, SmallVec<[f64; 16]>) {
+    let stride = p + 1;
+    let mut ndu: SmallVec<[f64; 64]> = smallvec![0.0; stride * stride];
+    let mut left: SmallVec<[f64; 16]> = smallvec![0.0; stride];
+    let mut right: SmallVec<[f64; 16]> = smallvec![0.0; stride];
+    ndu[0] = 1.0;
 
     for j in 1..=p {
         left[j] = u - knots[span + 1 - j];
         right[j] = knots[span + j] - u;
         let mut saved = 0.0;
         for r in 0..j {
-            ndu[j][r] = right[r + 1] + left[j - r];
-            let temp = if ndu[j][r].abs() > 1e-15 {
-                ndu[r][j - 1] / ndu[j][r]
+            ndu[j * stride + r] = right[r + 1] + left[j - r];
+            let temp = if ndu[j * stride + r].abs() > 1e-15 {
+                ndu[r * stride + (j - 1)] / ndu[j * stride + r]
             } else {
                 0.0
             };
-            ndu[r][j] = saved + right[r + 1] * temp;
+            ndu[r * stride + j] = saved + right[r + 1] * temp;
             saved = left[j - r] * temp;
         }
-        ndu[j][j] = saved;
+        ndu[j * stride + j] = saved;
     }
 
-    let mut n_vals = vec![0.0; p + 1];
-    let mut d_vals = vec![0.0; p + 1];
+    let mut n_vals: SmallVec<[f64; 16]> = smallvec![0.0; stride];
+    let mut d_vals: SmallVec<[f64; 16]> = smallvec![0.0; stride];
     for j in 0..=p {
-        n_vals[j] = ndu[j][p];
+        n_vals[j] = ndu[j * stride + p];
     }
 
     let pf = p as f64;
     for r in 0..=p {
         let mut d = 0.0;
         if r >= 1 {
-            let denom = ndu[p][r - 1];
+            let denom = ndu[p * stride + (r - 1)];
             if denom.abs() > 1e-15 {
-                d += ndu[r - 1][p - 1] / denom;
+                d += ndu[(r - 1) * stride + (p - 1)] / denom;
             }
         }
         if r < p {
-            let denom = ndu[p][r];
+            let denom = ndu[p * stride + r];
             if denom.abs() > 1e-15 {
-                d -= ndu[r][p - 1] / denom;
+                d -= ndu[r * stride + (p - 1)] / denom;
             }
         }
         d_vals[r] = pf * d;
     }
     (n_vals, d_vals)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expand_step_knots_rejects_oversized_multiplicities() {
+        let err = expand_step_knots(&[MAX_EXPANDED_KNOTS + 1], &[0.0]).unwrap_err();
+        assert!(err.to_string().contains("exceeds"));
+        let err_ovf = expand_step_knots(&[1, usize::MAX], &[0.0, 1.0]).unwrap_err();
+        assert!(err_ovf.to_string().contains("overflow"));
+    }
 }

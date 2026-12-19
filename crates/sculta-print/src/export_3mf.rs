@@ -626,34 +626,74 @@ fn deflate_rfc1951(data: &[u8]) -> Vec<u8> {
 // Pure-Rust OPC ZIP Writer (CRC-32 + Deflate method = 8)
 // ============================================================================
 
-const fn make_crc32_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
+const fn make_crc32_tables() -> [[u32; 256]; 8] {
+    let mut tables = [[0u32; 256]; 8];
     let mut i = 0usize;
     while i < 256 {
-        let mut crc = i as u32;
-        let mut j = 0;
-        while j < 8 {
-            crc = if (crc & 1) != 0 {
-                (crc >> 1) ^ 0xEDB8_8320
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if c & 1 != 0 {
+                0xEDB8_8320 ^ (c >> 1)
             } else {
-                crc >> 1
+                c >> 1
             };
-            j += 1;
+            k += 1;
         }
-        table[i] = crc;
+        tables[0][i] = c;
         i += 1;
     }
-    table
+    let mut t = 1usize;
+    while t < 8 {
+        let mut j = 0usize;
+        while j < 256 {
+            let prev = tables[t - 1][j];
+            tables[t][j] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            j += 1;
+        }
+        t += 1;
+    }
+    tables
 }
 
-const CRC32_TABLE: [u32; 256] = make_crc32_table();
+const CRC32_TABLES: [[u32; 256]; 8] = make_crc32_tables();
 
 fn zip_crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc = (crc >> 8) ^ CRC32_TABLE[((crc ^ u32::from(b)) & 0xFF) as usize];
+    let mut chunks = data.chunks_exact(8);
+    for c in &mut chunks {
+        let lo = u32::from_le_bytes([c[0], c[1], c[2], c[3]]) ^ crc;
+        let hi = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+        crc = CRC32_TABLES[7][(lo & 0xFF) as usize]
+            ^ CRC32_TABLES[6][((lo >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLES[5][((lo >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLES[4][(lo >> 24) as usize]
+            ^ CRC32_TABLES[3][(hi & 0xFF) as usize]
+            ^ CRC32_TABLES[2][((hi >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLES[1][((hi >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLES[0][(hi >> 24) as usize];
+    }
+    for &b in chunks.remainder() {
+        crc = (crc >> 8) ^ CRC32_TABLES[0][((crc ^ u32::from(b)) & 0xFF) as usize];
     }
     !crc
+}
+
+/// Emit a valid RFC 1951 Deflate (ZIP method 8) stream using stored blocks (zero LZ77/Huffman
+/// CPU cost for already-compressed payloads like `.png` thumbnails).
+fn deflate_stored_rfc1951(data: &[u8]) -> Vec<u8> {
+    let mut w = LsbBitWriter::new(data.len() + data.len() / 65_535 * 5 + 8);
+    if data.is_empty() {
+        w.write_stored_block(&[], true);
+        return w.finish();
+    }
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let end = (pos + 65_535).min(data.len());
+        w.write_stored_block(&data[pos..end], end == data.len());
+        pos = end;
+    }
+    w.finish()
 }
 
 fn write_zip(entries: &[(&str, &[u8])]) -> crate::Result<Vec<u8>> {
@@ -672,15 +712,23 @@ fn write_zip(entries: &[(&str, &[u8])]) -> crate::Result<Vec<u8>> {
             .map_err(|_| PrintError::Export(format!("ZIP entry name too long: '{name}'")))?;
         let uncomp_len = u32::try_from(data.len())
             .map_err(|_| PrintError::Export(format!("ZIP entry '{name}' exceeds 4 GiB")))?;
-        let comp = deflate_rfc1951(data);
-        let comp_len = u32::try_from(comp.len())
+        // PNG entries are already zlib-compressed: emit valid method-8 Deflate stored blocks
+        // (satisfies 3MF/OPC method-8 slicers while skipping LZ77+Huffman compression).
+        let store_raw = name.ends_with(".png") || name.ends_with(".PNG");
+        let comp = if store_raw {
+            deflate_stored_rfc1951(data)
+        } else {
+            deflate_rfc1951(data)
+        };
+        let method: u16 = 8; // Deflate
+        let payload: &[u8] = &comp;
+        let comp_len = u32::try_from(payload.len())
             .map_err(|_| PrintError::Export(format!("compressed '{name}' exceeds 4 GiB")))?;
         let local_off = u32::try_from(zip.len())
             .map_err(|_| PrintError::Export("ZIP archive exceeds 4 GiB".into()))?;
 
         let crc = zip_crc32(data);
         let flags: u16 = if name.is_ascii() { 0x0000 } else { 0x0800 };
-        let method: u16 = 8; // Deflate
         let dos_time: u16 = 0x0000; // 00:00:00
         let dos_date: u16 = 0x0021; // 1980-01-01 (valid calendar date)
 
@@ -697,7 +745,7 @@ fn write_zip(entries: &[(&str, &[u8])]) -> crate::Result<Vec<u8>> {
         zip.extend_from_slice(&name_len.to_le_bytes());
         zip.extend_from_slice(&0u16.to_le_bytes());
         zip.extend_from_slice(nb);
-        zip.extend_from_slice(&comp);
+        zip.extend_from_slice(payload);
 
         // Central directory header
         central.extend_from_slice(&0x0201_4B50u32.to_le_bytes());

@@ -551,18 +551,84 @@ pub fn run_mcp_stdio() -> crate::Result<()> {
     run_mcp_stdio_with_roots(&[])
 }
 
+const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+/// Read one newline-delimited JSON-RPC frame bounded to `max_bytes`, draining any oversized tail.
+fn read_bounded_line<R: io::BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<Option<Result<String, usize>>> {
+    let mut raw = Vec::new();
+    let mut total = 0usize;
+    let mut oversized = false;
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            return if total == 0 {
+                Ok(None)
+            } else if oversized {
+                Ok(Some(Err(total)))
+            } else {
+                Ok(Some(Ok(String::from_utf8_lossy(&raw).into_owned())))
+            };
+        }
+        let nl = buf.iter().position(|&b| b == b'\n');
+        let take = nl.map_or(buf.len(), |i| i + 1);
+        total = total.saturating_add(take);
+        if total > max_bytes {
+            oversized = true;
+            raw.clear();
+        } else if !oversized {
+            raw.extend_from_slice(&buf[..take]);
+        }
+        reader.consume(take);
+        if nl.is_some() {
+            return if oversized {
+                Ok(Some(Err(total)))
+            } else {
+                Ok(Some(Ok(String::from_utf8_lossy(&raw).into_owned())))
+            };
+        }
+    }
+}
+
 /// Run the stdio server with file access limited to `roots` (empty = unrestricted).
 pub fn run_mcp_stdio_with_roots(roots: &[PathBuf]) -> crate::Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
 
     loop {
-        let mut line = String::new();
-        let n = stdin.read_line(&mut line)?;
-        if n == 0 {
+        let frame = {
+            let mut reader = stdin.lock();
+            read_bounded_line(&mut reader, MAX_FRAME_BYTES)?
+        };
+        let Some(frame) = frame else {
             break;
-        }
-        if let Some(resp) = handle_jsonrpc_request_with_roots(&line, roots) {
+        };
+        let resp = match frame {
+            Err(len) => Some(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": {
+                        "code": -32600,
+                        "message": format!("request frame exceeds {MAX_FRAME_BYTES} bytes ({len} bytes)")
+                    }
+                })
+                .to_string(),
+            ),
+            Ok(line) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                handle_jsonrpc_request_with_roots(&line, roots)
+            }))
+            .unwrap_or_else(|_| {
+                Some(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": null,
+                        "error": { "code": -32603, "message": "internal tool panic recovered" }
+                    })
+                    .to_string(),
+                )
+            }),
+        };
+        if let Some(resp) = resp {
             let mut out = io::BufWriter::new(stdout.lock());
             writeln!(out, "{resp}")?;
             out.flush()?;
