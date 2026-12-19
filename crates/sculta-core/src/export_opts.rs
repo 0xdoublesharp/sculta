@@ -159,6 +159,88 @@ pub fn patch_glb_json(
     Ok(out)
 }
 
+/// Rewrite the JSON chunk of an owned `.glb` in place, leaving the binary chunk as it is.
+fn patch_glb_json_in_place(
+    mut glb: Vec<u8>,
+    edit: impl FnOnce(&mut serde_json::Value),
+) -> Result<Vec<u8>, String> {
+    if glb.len() < 20 || &glb[0..4] != b"glTF" || &glb[16..20] != b"JSON" {
+        return Err("not a binary glTF file".into());
+    }
+    let json_len = u32::from_le_bytes([glb[12], glb[13], glb[14], glb[15]]) as usize;
+    let json_end = 20usize
+        .checked_add(json_len)
+        .filter(|e| *e <= glb.len())
+        .ok_or("truncated glTF JSON chunk")?;
+    let mut root: serde_json::Value =
+        serde_json::from_slice(&glb[20..json_end]).map_err(|e| format!("glTF JSON: {e}"))?;
+    edit(&mut root);
+    let mut json = serde_json::to_vec(&root).map_err(|e| format!("glTF JSON: {e}"))?;
+    while json.len() % 4 != 0 {
+        json.push(b' ');
+    }
+    let old_len = glb.len();
+    let new_json_end = 20 + json.len();
+    let total = new_json_end + (old_len - json_end);
+    if total > old_len {
+        glb.resize(total, 0);
+        glb.copy_within(json_end..old_len, new_json_end);
+    } else if total < old_len {
+        glb.copy_within(json_end..old_len, new_json_end);
+        glb.truncate(total);
+    }
+    glb[8..12].copy_from_slice(&(total as u32).to_le_bytes());
+    glb[12..16].copy_from_slice(&(json.len() as u32).to_le_bytes());
+    glb[20..new_json_end].copy_from_slice(&json);
+    Ok(glb)
+}
+
+fn apply_glb_provenance(
+    root: &mut serde_json::Value,
+    unit: Unit,
+    node_extras: &[(&str, serde_json::Value)],
+    asset_decals: &[serde_json::Value],
+) {
+    let asset = &mut root["asset"];
+    asset["generator"] = serde_json::json!(concat!("sculta-core ", env!("CARGO_PKG_VERSION")));
+    if !asset["extras"].is_object() {
+        asset["extras"] = serde_json::json!({});
+    }
+    asset["extras"]["sculta_unit"] = serde_json::json!(unit.symbol());
+    asset["extras"]["sculta_version"] = serde_json::json!(env!("CARGO_PKG_VERSION"));
+    if !asset_decals.is_empty() {
+        asset["extras"]["sculta_decals"] = serde_json::json!(asset_decals);
+    }
+    if node_extras.is_empty() {
+        return;
+    }
+    let Some(nodes) = root["nodes"].as_array_mut() else {
+        return;
+    };
+    for (name, extras) in node_extras {
+        // A group node can share a part's name; the part is the one that carries a mesh.
+        let named = |n: &serde_json::Value| n["name"].as_str() == Some(*name);
+        let idx = nodes
+            .iter()
+            .position(|n| named(n) && n.get("mesh").is_some())
+            .or_else(|| nodes.iter().position(named));
+        if let Some(i) = idx {
+            nodes[i]["extras"] = extras.clone();
+        }
+    }
+}
+
+fn add_glb_provenance_owned(
+    glb: Vec<u8>,
+    unit: Unit,
+    node_extras: &[(&str, serde_json::Value)],
+    asset_decals: &[serde_json::Value],
+) -> Result<Vec<u8>, String> {
+    patch_glb_json_in_place(glb, |root| {
+        apply_glb_provenance(root, unit, node_extras, asset_decals);
+    })
+}
+
 /// Add provenance to a `.glb`: the model unit and engine version on `asset.extras`, optional
 /// world-space decal anchors on `asset.extras.sculta_decals`, and the given `extras` on each named part node.
 pub fn add_glb_provenance(
@@ -177,33 +259,7 @@ pub fn add_glb_provenance_with_decals(
     asset_decals: &[serde_json::Value],
 ) -> Result<Vec<u8>, String> {
     patch_glb_json(glb, |root| {
-        let asset = &mut root["asset"];
-        asset["generator"] = serde_json::json!(concat!("sculta-core ", env!("CARGO_PKG_VERSION")));
-        if !asset["extras"].is_object() {
-            asset["extras"] = serde_json::json!({});
-        }
-        asset["extras"]["sculta_unit"] = serde_json::json!(unit.symbol());
-        asset["extras"]["sculta_version"] = serde_json::json!(env!("CARGO_PKG_VERSION"));
-        if !asset_decals.is_empty() {
-            asset["extras"]["sculta_decals"] = serde_json::json!(asset_decals);
-        }
-        if node_extras.is_empty() {
-            return;
-        }
-        let Some(nodes) = root["nodes"].as_array_mut() else {
-            return;
-        };
-        for (name, extras) in node_extras {
-            // A group node can share a part's name; the part is the one that carries a mesh.
-            let named = |n: &serde_json::Value| n["name"].as_str() == Some(*name);
-            let idx = nodes
-                .iter()
-                .position(|n| named(n) && n.get("mesh").is_some())
-                .or_else(|| nodes.iter().position(named));
-            if let Some(i) = idx {
-                nodes[i]["extras"] = extras.clone();
-            }
-        }
+        apply_glb_provenance(root, unit, node_extras, asset_decals);
     })
 }
 
@@ -243,7 +299,7 @@ pub fn write_glb_nodes(nodes: &[GlbNode], opts: &GlbOptions) -> Result<Vec<u8>, 
         .iter()
         .filter_map(|n| n.extras.clone().map(|e| (n.name, e)))
         .collect();
-    add_glb_provenance(&glb, opts.unit, &extras)
+    add_glb_provenance_owned(glb, opts.unit, &extras, &[])
 }
 
 /// Serialize one PolyMesh to `.glb` bytes as a single `sculta_mesh` node, honouring export settings
@@ -264,7 +320,7 @@ pub fn write_glb_bytes_opts_named(
         Some((m, pivot)) if pivot == Vec3::ZERO => {
             write_named_glb_bytes(&m, opts.yup, opts.unit, name)?
         }
-        Some((m, _)) => {
+        Some((m, pivot)) => {
             let mpu = opts.unit.meters_per_unit();
             let node_ext = (!m.decal_anchors().is_empty()).then(|| {
                 let local: Vec<serde_json::Value> = m
@@ -279,27 +335,36 @@ pub fn write_glb_bytes_opts_named(
                 .iter()
                 .map(|a| a.to_gltf_json(opts.yup, mpu, Some(name)))
                 .collect();
-            let node = GlbNode {
+            let arc_m = Arc::new(m);
+            let wrapped = [SceneExportNode {
                 name,
-                mesh,
-                translation: [0.0, 0.0, 0.0],
-                extras: node_ext,
+                group: None,
+                mesh: &arc_m,
+                trs: Trs::from_translation(pivot),
+            }];
+            let scene_opts = GlbSceneOptions {
+                yup: opts.yup,
+                deduplicate: false,
+                preserve_node_names: true,
+                ..Default::default()
             };
-            let raw = write_glb_nodes(std::slice::from_ref(&node), opts).map_err(|e| {
-                if e.starts_with("scene had no") {
-                    "cannot export empty mesh to GLB".to_string()
-                } else {
-                    e
-                }
-            })?;
-            return if asset_decals.is_empty() {
-                Ok(raw)
-            } else {
-                add_glb_provenance_with_decals(&raw, opts.unit, &[], &asset_decals)
-            };
+            let raw = write_scene_glb_bytes_with_options(&wrapped, opts.unit, scene_opts).map_err(
+                |e| {
+                    if e.starts_with("scene had no") {
+                        "cannot export empty mesh to GLB".to_string()
+                    } else {
+                        e
+                    }
+                },
+            )?;
+            let mut node_extras: Vec<(&str, serde_json::Value)> = Vec::new();
+            if let Some(ext) = node_ext {
+                node_extras.push((name, ext));
+            }
+            return add_glb_provenance_owned(raw, opts.unit, &node_extras, &asset_decals);
         }
     };
-    add_glb_provenance(&glb, opts.unit, &[])
+    add_glb_provenance_owned(glb, opts.unit, &[], &[])
 }
 
 /// Export by extension string into memory bytes; `.glb` honours `opts.settings` (pivot, smoothing).

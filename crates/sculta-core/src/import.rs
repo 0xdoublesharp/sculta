@@ -1,11 +1,12 @@
 //! Pure-Rust, zero-external-crate 3D asset importers (`.glb`, `.obj`, `.stl`).
 //! Designed for fast, deterministic headless server item processing & CAD round-tripping.
 
+use crate::fast_hash::{map_with_capacity, FastMap};
 use crate::math::{Aabb, Vec3};
-use crate::mesh::{Material, PolyMesh, Texture};
+use crate::mesh::{Face, Material, PolyMesh, Tag, Texture};
 use serde_json::Value;
 use smallvec::SmallVec;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -16,6 +17,12 @@ fn ensure_outward_winding_if_closed(mesh: &mut PolyMesh) {
     let inv = crate::invariants::MeshInvariants::compute(mesh);
     if inv.boundary_edges == 0 && inv.signed_volume < 0.0 {
         mesh.flip_winding();
+    }
+    // The pass above just proved what a manifold certificate states (the rule strict mode uses in
+    // `Scene::set_part_certified`); reversing every face keeps it true. Recording it lets the
+    // scene's own invariant pass skip the edge grouping and vertex fans it would otherwise redo.
+    if inv.watertight && mesh.faces_have_distinct_verts(0) {
+        mesh.add_certificates(false, true);
     }
 }
 
@@ -56,7 +63,8 @@ pub fn read_obj_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
     let text = std::str::from_utf8(bytes).map_err(|e| format!("OBJ invalid UTF-8: {e}"))?;
     let mut raw_verts: Vec<Vec3> = Vec::new();
     let mut mesh = PolyMesh::new();
-    let mut weld: HashMap<(u64, u64, u64), usize> = HashMap::new();
+    let mut weld: FastMap<(u64, u64, u64), usize> = FastMap::default();
+    let imported_tag = Tag::from("imported");
 
     let mut face_count = 0;
     let mut lines = text.lines();
@@ -127,7 +135,19 @@ pub fn read_obj_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
                 face_verts.pop();
             }
             if face_verts.len() >= 3 {
-                mesh.add_face(face_verts, 0, Some("imported"));
+                let lineage = mesh.alloc_lineage();
+                let mut tags = SmallVec::new();
+                tags.push(imported_tag.clone());
+                mesh.faces.push(Face {
+                    verts: face_verts,
+                    lineage,
+                    tags,
+                    op_id: 0,
+                    mat_id: 0,
+                    uvs: Vec::new(),
+                    colors: Vec::new(),
+                    surface: None,
+                });
             }
         }
     }
@@ -159,7 +179,10 @@ pub fn read_stl_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
                 ));
             }
             let mut mesh = PolyMesh::new();
-            let mut weld: HashMap<(u64, u64, u64), usize> = HashMap::with_capacity(n_tris);
+            mesh.faces.reserve(n_tris);
+            mesh.verts.reserve(n_tris / 2);
+            let mut weld: FastMap<(u64, u64, u64), usize> = map_with_capacity(n_tris);
+            let imported_tag = Tag::from("imported");
             for i in 0..n_tris {
                 let base = 84 + i * 50 + 12; // skip normal (12 bytes)
                 let mut tri = [0usize; 3];
@@ -175,7 +198,19 @@ pub fn read_stl_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
                     *slot = *weld.entry(exact_position_key(p)).or_insert_with(|| mesh.add_vert(p));
                 }
                 if tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0] {
-                    mesh.add_face(SmallVec::from_slice(&tri), 0, Some("imported"));
+                    let lineage = mesh.alloc_lineage();
+                    let mut tags = SmallVec::new();
+                    tags.push(imported_tag.clone());
+                    mesh.faces.push(Face {
+                        verts: SmallVec::from_slice(&tri),
+                        lineage,
+                        tags,
+                        op_id: 0,
+                        mat_id: 0,
+                        uvs: Vec::new(),
+                        colors: Vec::new(),
+                        surface: None,
+                    });
                 }
             }
             if mesh.faces.is_empty() {
@@ -189,7 +224,8 @@ pub fn read_stl_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
     // Fallback: ASCII STL
     let text = std::str::from_utf8(bytes).map_err(|_| "STL is neither valid binary nor UTF-8 ASCII".to_string())?;
     let mut mesh = PolyMesh::new();
-    let mut weld: HashMap<(u64, u64, u64), usize> = HashMap::new();
+    let mut weld: FastMap<(u64, u64, u64), usize> = FastMap::default();
+    let imported_tag = Tag::from("imported");
     // Defer welding until a complete facet closes. Never borrow vertices
     // from the next facet to complete a truncated triangle.
     let mut facet: Option<SmallVec<[Vec3; 3]>> = None;
@@ -228,7 +264,19 @@ pub fn read_stl_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
                 *slot = *weld.entry(exact_position_key(p)).or_insert_with(|| mesh.add_vert(p));
             }
             if tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0] {
-                mesh.add_face(SmallVec::from_slice(&tri), 0, Some("imported"));
+                let lineage = mesh.alloc_lineage();
+                let mut tags = SmallVec::new();
+                tags.push(imported_tag.clone());
+                mesh.faces.push(Face {
+                    verts: SmallVec::from_slice(&tri),
+                    lineage,
+                    tags,
+                    op_id: 0,
+                    mat_id: 0,
+                    uvs: Vec::new(),
+                    colors: Vec::new(),
+                    surface: None,
+                });
             }
         } else if facet.is_some()
             && (keyword.eq_ignore_ascii_case("solid") || keyword.eq_ignore_ascii_case("endsolid"))
@@ -578,7 +626,7 @@ type ImageBytes = (&'static str, Arc<[u8]>);
 /// how many more image bytes may be copied: never more than the binary chunk holds, however
 /// many images point at the same bytes.
 struct ImageCache {
-    images: HashMap<usize, Option<ImageBytes>>,
+    images: FastMap<usize, Option<ImageBytes>>,
     budget: usize,
 }
 
@@ -923,11 +971,31 @@ pub(crate) fn read_glb_geometry(
         }
     }
 
+    let imported_tag = Tag::from("imported");
     let mut out = PolyMesh::new();
-    let mut weld: HashMap<(i64, i64, i64), usize> = HashMap::new();
+    let mut weld: FastMap<(i64, i64, i64), usize> = FastMap::default();
     let mut weld_quant: Option<f64> = None;
-    let mut mat_map: HashMap<usize, (u16, UvTransform)> = HashMap::new();
-    let mut images = ImageCache { images: HashMap::new(), budget: bin.len() };
+    let mut mat_map: FastMap<usize, (u16, UvTransform)> = FastMap::default();
+    let mut images = ImageCache { images: FastMap::default(), budget: bin.len() };
+
+    let mats_slice = mats_arr.map(Vec::as_slice);
+    let mut need_default_slot = false;
+    let mut reserved_default = false;
+    let mut used_default = false;
+    if !separate_parts {
+        let mut est_faces = 0usize;
+        for &(mesh_idx, _, _, _) in &mesh_instances {
+            let Some(mobj) = meshes_arr.get(mesh_idx) else { continue };
+            let Some(prims) = mobj.get("primitives").and_then(|v| v.as_array()) else { continue };
+            for prim in prims {
+                if !glb_prim_has_valid_material(prim, mats_slice) {
+                    need_default_slot = true;
+                }
+                est_faces = est_faces.saturating_add(glb_prim_est_tris(prim, accessors));
+            }
+        }
+        out.faces.reserve(est_faces.min(MAX_IMPORT_FACES));
+    }
 
     let mut parts = Vec::new();
     let mut names = HashSet::new();
@@ -939,6 +1007,19 @@ pub(crate) fn read_glb_geometry(
         }
         let Some(mobj) = meshes_arr.get(mesh_idx) else { continue };
         let Some(prims) = mobj.get("primitives").and_then(|v| v.as_array()) else { continue };
+        if separate_parts {
+            need_default_slot = false;
+            reserved_default = false;
+            used_default = false;
+            let mut est_faces = 0usize;
+            for prim in prims {
+                if !glb_prim_has_valid_material(prim, mats_slice) {
+                    need_default_slot = true;
+                }
+                est_faces = est_faces.saturating_add(glb_prim_est_tris(prim, accessors));
+            }
+            out.faces.reserve(est_faces.min(MAX_IMPORT_FACES));
+        }
         let flip_winding = mat4_det3(&world_m) < 0.0;
         for prim in prims {
             // TRIANGLES (default) or TRIANGLE_STRIP.
@@ -1020,6 +1101,7 @@ pub(crate) fn read_glb_geometry(
             }
             let quant = *weld_quant.get_or_insert_with(|| weld_quant_from_aabb(&prim_bb));
             let mut local_v: Vec<usize> = Vec::with_capacity(pos_count);
+            weld.reserve(pos_count);
             for wp in world_pts {
                 let vi = *weld.entry(weld_key_q(wp, quant)).or_insert_with(|| out.add_vert(wp));
                 local_v.push(vi);
@@ -1152,9 +1234,10 @@ pub(crate) fn read_glb_geometry(
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
                     let name = mval.get("name").and_then(|v| v.as_str()).unwrap_or("imported_mat").to_string();
-                    // Slot 0 stays the default material so primitives without one keep it (#187).
-                    if out.materials.is_empty() {
+                    // Slot 0 stays the default material only when some primitive lacks one (#187).
+                    if out.materials.is_empty() && need_default_slot {
                         out.materials.push(Material::default());
+                        reserved_default = true;
                     }
                     warnings.material(mval);
                     let base_info = pbr.and_then(|p| p.get("baseColorTexture"));
@@ -1262,16 +1345,34 @@ pub(crate) fn read_glb_geometry(
                         ([tri[0], tri[1], tri[2]], [tri_local[0], tri_local[1], tri_local[2]])
                     };
                     face_count += 1;
-                    let fi = out.add_face(SmallVec::from_slice(&ordered), 0, Some("imported"));
-                    if let Some(slot) = mat_slot {
-                        out.faces[fi].mat_id = slot;
-                    }
-                    if let Some(ref cols) = local_colors {
-                        out.faces[fi].colors = vec![cols[col_ord[0]], cols[col_ord[1]], cols[col_ord[2]]];
-                    }
-                    if let Some(ref uvs) = local_uvs {
-                        out.faces[fi].uvs = vec![uvs[col_ord[0]], uvs[col_ord[1]], uvs[col_ord[2]]];
-                    }
+                    let mat_id = match mat_slot {
+                        Some(slot) => slot,
+                        None => {
+                            used_default = true;
+                            0
+                        }
+                    };
+                    let lineage = out.alloc_lineage();
+                    let mut tags = SmallVec::new();
+                    tags.push(imported_tag.clone());
+                    let colors = match local_colors {
+                        Some(ref cols) => vec![cols[col_ord[0]], cols[col_ord[1]], cols[col_ord[2]]],
+                        None => Vec::new(),
+                    };
+                    let uvs = match local_uvs {
+                        Some(ref uvs) => vec![uvs[col_ord[0]], uvs[col_ord[1]], uvs[col_ord[2]]],
+                        None => Vec::new(),
+                    };
+                    out.faces.push(Face {
+                        verts: SmallVec::from_slice(&ordered),
+                        lineage,
+                        tags,
+                        op_id: 0,
+                        mat_id,
+                        uvs,
+                        colors,
+                        surface: None,
+                    });
                 }
             }
         }
@@ -1285,7 +1386,9 @@ pub(crate) fn read_glb_geometry(
                     unique = format!("{base}_{suffix}");
                     suffix += 1;
                 }
-                drop_unused_default_slot(&mut out);
+                if reserved_default && !used_default {
+                    drop_unused_default_slot(&mut out);
+                }
                 ensure_outward_winding_if_closed(&mut out);
                 let mut segments = Vec::new();
                 let mut parent = group;
@@ -1307,7 +1410,9 @@ pub(crate) fn read_glb_geometry(
         }
     }
     if !separate_parts && !out.faces.is_empty() {
-        drop_unused_default_slot(&mut out);
+        if reserved_default && !used_default {
+            drop_unused_default_slot(&mut out);
+        }
         ensure_outward_winding_if_closed(&mut out);
         parts.push((String::new(), String::new(), out));
     }
@@ -1315,6 +1420,51 @@ pub(crate) fn read_glb_geometry(
         return Err(if separate_parts { "GLB contained no visual triangle meshes" } else { "GLB contained no triangle meshes" }.into());
     }
     Ok(parts)
+}
+
+fn glb_prim_has_valid_material(prim: &Value, mats_arr: Option<&[Value]>) -> bool {
+    let mode = prim.get("mode").and_then(|v| v.as_u64()).unwrap_or(4);
+    if !matches!(mode, 4 | 5) {
+        return true;
+    }
+    if prim
+        .get("attributes")
+        .and_then(|a| a.get("POSITION"))
+        .and_then(|v| v.as_u64())
+        .is_none()
+    {
+        return true;
+    }
+    prim.get("material")
+        .and_then(|v| v.as_u64())
+        .and_then(|mi| usize::try_from(mi).ok())
+        .and_then(|mi| mats_arr.and_then(|arr| arr.get(mi)))
+        .is_some()
+}
+
+fn glb_prim_est_tris(prim: &Value, accessors: &[Value]) -> usize {
+    let mode = prim.get("mode").and_then(|v| v.as_u64()).unwrap_or(4);
+    if !matches!(mode, 4 | 5) {
+        return 0;
+    }
+    let count_acc = prim
+        .get("indices")
+        .and_then(|v| v.as_u64())
+        .or_else(|| prim.get("attributes").and_then(|a| a.get("POSITION")).and_then(|v| v.as_u64()));
+    let Some(acc_i) = count_acc.and_then(|v| usize::try_from(v).ok()) else {
+        return 0;
+    };
+    let count = accessors
+        .get(acc_i)
+        .and_then(|a| a.get("count"))
+        .and_then(|v| v.as_u64())
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(0);
+    if mode == 5 {
+        count.saturating_sub(2)
+    } else {
+        count / 3
+    }
 }
 
 /// Drop the reserved default material slot (#187) when every face has a real material.
@@ -1366,16 +1516,29 @@ pub fn union_glb_parts(parts: Vec<(String, PolyMesh)>) -> Result<PolyMesh, Strin
                 if operands.len() + groups.len() > MAX_OPERANDS {
                     return Err(format!("solid conversion exceeds {MAX_OPERANDS} operands"));
                 }
+                let imported_tag = Tag::from("imported");
                 for group in groups {
                     let mut shell = PolyMesh::new();
-                    let mut indices = HashMap::new();
+                    shell.faces.reserve(group.len());
+                    let mut indices: FastMap<usize, usize> = map_with_capacity(group.len());
                     for fi in group {
                         let src = &mesh.faces[fi];
                         let ring = src.verts.iter().map(|&v| {
                             *indices.entry(v).or_insert_with(|| shell.add_vert(mesh.verts[v]))
                         }).collect::<SmallVec<[usize; 4]>>();
-                        let fi = shell.add_face(ring, src.op_id, Some("imported"));
-                        shell.faces[fi].mat_id = src.mat_id;
+                        let lineage = shell.alloc_lineage();
+                        let mut tags = SmallVec::new();
+                        tags.push(imported_tag.clone());
+                        shell.faces.push(Face {
+                            verts: ring,
+                            lineage,
+                            tags,
+                            op_id: src.op_id,
+                            mat_id: src.mat_id,
+                            uvs: Vec::new(),
+                            colors: Vec::new(),
+                            surface: None,
+                        });
                     }
                     if shell.signed_volume() <= 0.0 {
                         return Err(format!("cannot union inward or volume-less shell in '{name}'"));

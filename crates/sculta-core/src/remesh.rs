@@ -4,8 +4,202 @@
 use crate::boolean::{boolean_op, BoolOp};
 use crate::invariants::MeshInvariants;
 use crate::math::Vec3;
-use crate::mesh::PolyMesh;
-use smallvec::smallvec;
+use crate::mesh::{Face, PolyMesh, Tag};
+use smallvec::{smallvec, SmallVec};
+
+#[cfg(not(target_arch = "wasm32"))]
+fn remesh_worker_threads() -> usize {
+    if let Ok(val) = std::env::var("SCULTA_THREADS") {
+        if let Ok(n) = val.trim().parse::<usize>() {
+            return n.clamp(1, 64);
+        }
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 8)
+}
+
+fn fill_inside_z_slice(
+    scan_z: &mut [SmallVec<[(f64, i32); 4]>],
+    inside_z: &mut [bool],
+    nx: usize,
+    ny: usize,
+    ox: f64,
+    inv_h: f64,
+) {
+    for (iy, xs) in scan_z.iter_mut().enumerate().take(ny - 1).skip(1) {
+        if xs.len() < 2 {
+            continue;
+        }
+        xs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let base = iy * nx;
+        let mut winding = 0i32;
+        for k in 0..(xs.len() - 1) {
+            winding += xs[k].1;
+            if winding != 0 {
+                let x_in = xs[k].0;
+                let x_out = xs[k + 1].0;
+                let ix0 =
+                    (((x_in - ox) * inv_h).ceil() as isize).clamp(1, nx as isize - 2) as usize;
+                let ix1 =
+                    (((x_out - ox) * inv_h).floor() as isize).clamp(1, nx as isize - 2) as usize;
+                if ix0 <= ix1 {
+                    inside_z[base + ix0..=base + ix1].fill(true);
+                }
+            }
+        }
+    }
+}
+
+type SliceVerts = Vec<(usize, Vec3)>;
+
+struct SurfaceNetCtx<'a> {
+    inside: &'a [bool],
+    scanlines: &'a [SmallVec<[(f64, i32); 4]>],
+    scan_y: &'a [SmallVec<[f64; 4]>],
+    scan_z: &'a [SmallVec<[f64; 4]>],
+    origin: Vec3,
+    h: f64,
+    nx: usize,
+    ny: usize,
+}
+
+const CUBE_EDGES: [(usize, usize); 12] = [
+    (0, 1), (2, 3), (4, 5), (6, 7),
+    (0, 2), (1, 3), (4, 6), (5, 7),
+    (0, 4), (1, 5), (2, 6), (3, 7),
+];
+
+fn surface_nets_z_slice(ctx: &SurfaceNetCtx<'_>, z: usize, out_slice: &mut SliceVerts) {
+    let nx = ctx.nx;
+    let ny = ctx.ny;
+    let nx1 = nx - 1;
+    let ny1 = ny - 1;
+    let h = ctx.h;
+    let ox = ctx.origin.x;
+    let oy = ctx.origin.y;
+    let pz0 = ctx.origin.z + (z as f64) * h;
+    let inside = ctx.inside;
+    let z0_off = z * ny;
+    let z1_off = (z + 1) * ny;
+
+    let snap = |hits: &[f64], lo: f64, hi: f64, def: f64| -> f64 {
+        let mut best = def;
+        let mut best_d = h * 0.6;
+        for &xh in hits {
+            if xh >= lo - 1e-9 && xh <= hi + 1e-9 {
+                let d = (xh - def).abs();
+                if d < best_d {
+                    best_d = d;
+                    best = xh;
+                }
+            }
+        }
+        best
+    };
+
+    for y in 0..ny1 {
+        let py0 = oy + (y as f64) * h;
+        let b00 = (z0_off + y) * nx;
+        let b01 = (z0_off + y + 1) * nx;
+        let b10 = (z1_off + y) * nx;
+        let b11 = (z1_off + y + 1) * nx;
+        let mut x = 0usize;
+        let mut col_left = (inside[b00] as u8)
+            | ((inside[b01] as u8) << 2)
+            | ((inside[b10] as u8) << 4)
+            | ((inside[b11] as u8) << 6);
+        while x < nx1 {
+            if (col_left == 0 || col_left == 0x55) && x + 8 <= nx {
+                if col_left == 0
+                    && inside[b00 + x..b00 + x + 8] == [false; 8]
+                    && inside[b01 + x..b01 + x + 8] == [false; 8]
+                    && inside[b10 + x..b10 + x + 8] == [false; 8]
+                    && inside[b11 + x..b11 + x + 8] == [false; 8]
+                {
+                    x += 7;
+                    continue;
+                }
+                if col_left == 0x55
+                    && inside[b00 + x..b00 + x + 8] == [true; 8]
+                    && inside[b01 + x..b01 + x + 8] == [true; 8]
+                    && inside[b10 + x..b10 + x + 8] == [true; 8]
+                    && inside[b11 + x..b11 + x + 8] == [true; 8]
+                {
+                    x += 7;
+                    continue;
+                }
+            }
+            let x1 = x + 1;
+            let col_right = (inside[b00 + x1] as u8)
+                | ((inside[b01 + x1] as u8) << 2)
+                | ((inside[b10 + x1] as u8) << 4)
+                | ((inside[b11 + x1] as u8) << 6);
+            let mask = col_left | (col_right << 1);
+            col_left = col_right;
+            if mask == 0 || mask == 255 {
+                x = x1;
+                continue;
+            }
+            let px0 = ox + (x as f64) * h;
+            let corners = [
+                Vec3::new(px0, py0, pz0),
+                Vec3::new(px0 + h, py0, pz0),
+                Vec3::new(px0, py0 + h, pz0),
+                Vec3::new(px0 + h, py0 + h, pz0),
+                Vec3::new(px0, py0, pz0 + h),
+                Vec3::new(px0 + h, py0, pz0 + h),
+                Vec3::new(px0, py0 + h, pz0 + h),
+                Vec3::new(px0 + h, py0 + h, pz0 + h),
+            ];
+            // Sub-voxel exact crossing placement along X, Y, and Z edges using real triangle intersections!
+            let mut sum = Vec3::ZERO;
+            let mut cnt = 0usize;
+            for &(a, b) in &CUBE_EDGES {
+                if ((mask >> a) & 1) != ((mask >> b) & 1) {
+                    let mut mid = (corners[a] + corners[b]) * 0.5;
+                    match a ^ b {
+                        1 => {
+                            let dy = (a >> 1) & 1;
+                            let dz = (a >> 2) & 1;
+                            let xs = &ctx.scanlines[(z + dz) * ny + (y + dy)];
+                            let mut best = mid.x;
+                            let mut best_d = h * 0.6;
+                            for &(xh, _) in xs {
+                                if xh >= px0 - 1e-9 && xh <= px0 + h + 1e-9 {
+                                    let d = (xh - mid.x).abs();
+                                    if d < best_d {
+                                        best_d = d;
+                                        best = xh;
+                                    }
+                                }
+                            }
+                            mid.x = best;
+                        }
+                        2 => {
+                            let dx = a & 1;
+                            let dz = (a >> 2) & 1;
+                            mid.y = snap(&ctx.scan_y[(z + dz) * nx + (x + dx)], py0, py0 + h, mid.y);
+                        }
+                        4 => {
+                            let dx = a & 1;
+                            let dy = (a >> 1) & 1;
+                            mid.z = snap(&ctx.scan_z[(y + dy) * nx + (x + dx)], pz0, pz0 + h, mid.z);
+                        }
+                        _ => {}
+                    }
+                    sum += mid;
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 {
+                out_slice.push((b00 + x, sum / (cnt as f64)));
+            }
+            x = x1;
+        }
+    }
+}
 
 /// Fast exact X-scanline Jordan-curve ray-triangle parity voxelizer + Surface Nets dual contourer.
 /// Computes exact triangle crossings per `(y, z)` scanline in O(T * tri_bbox_yz + N^3) — 20x-100x faster
@@ -51,9 +245,9 @@ pub fn remesh_voxel(mesh: &PolyMesh, voxel_size: f64, op_id: u32) -> Result<Poly
 
     // Collect triangles and project onto `(y, z)`, `(x, z)`, and `(x, y)` scanlines with tiny
     // deterministic jitter so rays never graze exact vertices or edges (SoS parity guarantee!).
-    let mut scanlines: Vec<Vec<(f64, i32)>> = vec![Vec::new(); ny * nz];
-    let mut scan_y: Vec<Vec<f64>> = vec![Vec::new(); nx * nz];
-    let mut scan_z: Vec<Vec<f64>> = vec![Vec::new(); nx * ny];
+    let mut scanlines: Vec<SmallVec<[(f64, i32); 4]>> = vec![SmallVec::new(); ny * nz];
+    let mut scan_y: Vec<SmallVec<[f64; 4]>> = vec![SmallVec::new(); nx * nz];
+    let mut scan_z: Vec<SmallVec<[f64; 4]>> = vec![SmallVec::new(); nx * ny];
     let eps_x = 1.793e-7 * h;
     let eps_y = 1.137e-7 * h;
     let eps_z = 2.713e-7 * h;
@@ -142,31 +336,47 @@ pub fn remesh_voxel(mesh: &PolyMesh, voxel_size: f64, op_id: u32) -> Result<Poly
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    let max_workers = remesh_worker_threads();
+
     let idx3 = |x: usize, y: usize, z: usize| -> usize { (z * ny + y) * nx + x };
     let mut inside = vec![false; nx * ny * nz];
-    for iz in 1..(nz - 1) {
-        let row_off = iz * ny;
-        for iy in 1..(ny - 1) {
-            let xs = &mut scanlines[row_off + iy];
-            if xs.len() < 2 {
-                continue;
-            }
-            xs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-            let base = (iz * ny + iy) * nx;
-            let mut winding = 0i32;
-            for k in 0..(xs.len() - 1) {
-                winding += xs[k].1;
-                if winding != 0 {
-                    let x_in = xs[k].0;
-                    let x_out = xs[k + 1].0;
-                    let ix0 = (((x_in - origin.x) * inv_h).ceil() as isize).clamp(1, nx as isize - 2) as usize;
-                    let ix1 = (((x_out - origin.x) * inv_h).floor() as isize).clamp(1, nx as isize - 2) as usize;
-                    if ix0 <= ix1 {
-                        for ix in ix0..=ix1 {
-                            inside[base + ix] = true;
+    let slice_stride = ny * nx;
+    let active_z = nz.saturating_sub(2);
+    if active_z > 0 {
+        let inside_mid = &mut inside[slice_stride..(nz - 1) * slice_stride];
+        let scan_mid = &mut scanlines[ny..(nz - 1) * ny];
+        #[cfg(not(target_arch = "wasm32"))]
+        let parallel_fill = nz >= 16 && max_workers >= 2;
+        #[cfg(target_arch = "wasm32")]
+        let parallel_fill = false;
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if parallel_fill {
+            let n_threads = max_workers.min(active_z);
+            let z_per_thread = active_z.div_ceil(n_threads);
+            std::thread::scope(|s| {
+                for (scan_chunk, inside_chunk) in scan_mid
+                    .chunks_mut(z_per_thread * ny)
+                    .zip(inside_mid.chunks_mut(z_per_thread * slice_stride))
+                {
+                    s.spawn(move || {
+                        for (scan_z_slice, inside_z_slice) in scan_chunk
+                            .chunks_exact_mut(ny)
+                            .zip(inside_chunk.chunks_exact_mut(slice_stride))
+                        {
+                            fill_inside_z_slice(scan_z_slice, inside_z_slice, nx, ny, origin.x, inv_h);
                         }
-                    }
+                    });
                 }
+            });
+        }
+        if !parallel_fill {
+            for (scan_z_slice, inside_z_slice) in scan_mid
+                .chunks_exact_mut(ny)
+                .zip(inside_mid.chunks_exact_mut(slice_stride))
+            {
+                fill_inside_z_slice(scan_z_slice, inside_z_slice, nx, ny, origin.x, inv_h);
             }
         }
     }
@@ -208,70 +418,226 @@ pub fn remesh_voxel(mesh: &PolyMesh, voxel_size: f64, op_id: u32) -> Result<Poly
 
     // Monotone interior-only (`false -> true`) repair guarantees termination and keeps the
     // outer padding layer (`0` and `n-1`) strictly `false` (preserving B=0).
+    // Pass 0 scans with an 8-cell empty/full fast skip; passes 1+ process only dirty cells
+    // via flat bitsets in exact lexicographic `(z, y, x)` order (propagating forward cascades
+    // in the same pass and backward neighbors into the next pass for 100% bit-identical output).
+    const CORNER_OFFS: [(usize, usize, usize); 8] = [
+        (0, 0, 0),
+        (1, 0, 0),
+        (0, 1, 0),
+        (1, 1, 0),
+        (0, 0, 1),
+        (1, 0, 1),
+        (0, 1, 1),
+        (1, 1, 1),
+    ];
+    let best_manifold_add = |mask: u8, x: usize, y: usize, z: usize| -> u8 {
+        let x0_in = x >= 1 && x + 1 < nx;
+        let x1_in = x + 2 < nx;
+        let y0_in = y >= 1 && y + 1 < ny;
+        let y1_in = y + 2 < ny;
+        let z0_in = z >= 1 && z + 1 < nz;
+        let z1_in = z + 2 < nz;
+        let mut interior = 0u8;
+        if x0_in && y0_in && z0_in { interior |= 1; }
+        if x1_in && y0_in && z0_in { interior |= 2; }
+        if x0_in && y1_in && z0_in { interior |= 4; }
+        if x1_in && y1_in && z0_in { interior |= 8; }
+        if x0_in && y0_in && z1_in { interior |= 16; }
+        if x1_in && y0_in && z1_in { interior |= 32; }
+        if x0_in && y1_in && z1_in { interior |= 64; }
+        if x1_in && y1_in && z1_in { interior |= 128; }
+        let avail = interior & !mask;
+        let mut best_add = avail;
+        let mut best_cnt = avail.count_ones() + 1;
+        let mut sub = avail;
+        while sub != 0 {
+            let cnt = sub.count_ones();
+            if cnt <= best_cnt
+                && MANIFOLD_MASK[(mask | sub) as usize]
+                && (cnt < best_cnt || sub < best_add)
+            {
+                best_cnt = cnt;
+                best_add = sub;
+            }
+            sub = (sub - 1) & avail;
+        }
+        best_add
+    };
+
+    let nx1 = nx - 1;
+    let ny1 = ny - 1;
+    let nz1 = nz - 1;
+    let xy1 = nx1 * ny1;
+    let num_words = (xy1 * nz1).div_ceil(64);
+    let mut dirty_cur: Vec<u64> = Vec::new();
+    let mut dirty_next: Vec<u64> = Vec::new();
     let max_passes = (nx + ny + nz).max(64);
-    for _pass in 0..max_passes {
-        let mut changed = false;
-        for z in 0..(nz - 1) {
-            let z0_in = z >= 1 && z <= nz - 2;
-            let z1_in = z < nz - 2;
-            for y in 0..(ny - 1) {
-                let y0_in = y >= 1 && y <= ny - 2;
-                let y1_in = y < ny - 2;
-                for x in 0..(nx - 1) {
-                    let mut mask = 0u8;
-                    if inside[idx3(x, y, z)] { mask |= 1; }
-                    if inside[idx3(x + 1, y, z)] { mask |= 2; }
-                    if inside[idx3(x, y + 1, z)] { mask |= 4; }
-                    if inside[idx3(x + 1, y + 1, z)] { mask |= 8; }
-                    if inside[idx3(x, y, z + 1)] { mask |= 16; }
-                    if inside[idx3(x + 1, y, z + 1)] { mask |= 32; }
-                    if inside[idx3(x, y + 1, z + 1)] { mask |= 64; }
-                    if inside[idx3(x + 1, y + 1, z + 1)] { mask |= 128; }
+
+    // Pass 0: full lexicographic scan with fast uniform empty/full run skip.
+    let mut any_dirty_next = false;
+    for z in 0..nz1 {
+        let z0_off = z * ny;
+        let z1_off = (z + 1) * ny;
+        let cz_base = z * xy1;
+        for y in 0..ny1 {
+            let b00 = (z0_off + y) * nx;
+            let b01 = (z0_off + y + 1) * nx;
+            let b10 = (z1_off + y) * nx;
+            let b11 = (z1_off + y + 1) * nx;
+            let cy_base = cz_base + y * nx1;
+            let mut x = 0usize;
+            let mut col_left = (inside[b00] as u8)
+                | ((inside[b01] as u8) << 2)
+                | ((inside[b10] as u8) << 4)
+                | ((inside[b11] as u8) << 6);
+            while x < nx1 {
+                if (col_left == 0 || col_left == 0x55) && x + 8 <= nx {
+                    if col_left == 0
+                        && inside[b00 + x..b00 + x + 8] == [false; 8]
+                        && inside[b01 + x..b01 + x + 8] == [false; 8]
+                        && inside[b10 + x..b10 + x + 8] == [false; 8]
+                        && inside[b11 + x..b11 + x + 8] == [false; 8]
+                    {
+                        x += 7;
+                        continue;
+                    }
+                    if col_left == 0x55
+                        && inside[b00 + x..b00 + x + 8] == [true; 8]
+                        && inside[b01 + x..b01 + x + 8] == [true; 8]
+                        && inside[b10 + x..b10 + x + 8] == [true; 8]
+                        && inside[b11 + x..b11 + x + 8] == [true; 8]
+                    {
+                        x += 7;
+                        continue;
+                    }
+                }
+                let x1 = x + 1;
+                let mut col_right = (inside[b00 + x1] as u8)
+                    | ((inside[b01 + x1] as u8) << 2)
+                    | ((inside[b10 + x1] as u8) << 4)
+                    | ((inside[b11 + x1] as u8) << 6);
+                let mask = col_left | (col_right << 1);
+                if !MANIFOLD_MASK[mask as usize] {
+                    let best_add = best_manifold_add(mask, x, y, z);
+                    if best_add != 0 {
+                        let cid = cy_base + x;
+                        if dirty_next.is_empty() {
+                            dirty_next.resize(num_words, 0);
+                        }
+                        let mut bits = best_add;
+                        while bits != 0 {
+                            let ci = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            let (dx, dy, dz) = CORNER_OFFS[ci];
+                            let vx = x + dx;
+                            let vy = y + dy;
+                            let vz = z + dz;
+                            inside[idx3(vx, vy, vz)] = true;
+                            let cx_lo = vx.saturating_sub(1);
+                            let cx_hi = vx.min(nx1 - 1);
+                            let cy_lo = vy.saturating_sub(1);
+                            let cy_hi = vy.min(ny1 - 1);
+                            let cz_lo = vz.saturating_sub(1);
+                            let cz_hi = vz.min(nz1 - 1);
+                            for cz in cz_lo..=cz_hi {
+                                let cz_b = cz * xy1;
+                                for cy in cy_lo..=cy_hi {
+                                    let cy_b = cz_b + cy * nx1;
+                                    for cx in cx_lo..=cx_hi {
+                                        let nb_cid = cy_b + cx;
+                                        if nb_cid < cid {
+                                            dirty_next[nb_cid >> 6] |= 1u64 << (nb_cid & 63);
+                                            any_dirty_next = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        col_right |= (best_add & 0xAA) >> 1;
+                    }
+                }
+                col_left = col_right;
+                x = x1;
+            }
+        }
+    }
+
+    // Passes 1..max_passes: visit only dirty cells in exact lexicographic order.
+    if any_dirty_next {
+        dirty_cur.resize(num_words, 0);
+        for _pass in 1..max_passes {
+            std::mem::swap(&mut dirty_cur, &mut dirty_next);
+            dirty_next.fill(0);
+            any_dirty_next = false;
+            for word_idx in 0..num_words {
+                loop {
+                    let w = dirty_cur[word_idx];
+                    if w == 0 {
+                        break;
+                    }
+                    let bit = w.trailing_zeros() as usize;
+                    dirty_cur[word_idx] = w & (w - 1);
+                    let cid = (word_idx << 6) + bit;
+                    let z = cid / xy1;
+                    let rem = cid - z * xy1;
+                    let y = rem / nx1;
+                    let x = rem - y * nx1;
+
+                    let b00 = (z * ny + y) * nx + x;
+                    let b01 = b00 + nx;
+                    let b10 = b00 + slice_stride;
+                    let b11 = b10 + nx;
+                    let mask = (inside[b00] as u8)
+                        | ((inside[b00 + 1] as u8) << 1)
+                        | ((inside[b01] as u8) << 2)
+                        | ((inside[b01 + 1] as u8) << 3)
+                        | ((inside[b10] as u8) << 4)
+                        | ((inside[b10 + 1] as u8) << 5)
+                        | ((inside[b11] as u8) << 6)
+                        | ((inside[b11 + 1] as u8) << 7);
                     if MANIFOLD_MASK[mask as usize] {
                         continue;
                     }
-                    let x0_in = x >= 1 && x <= nx - 2;
-                    let x1_in = x < nx - 2;
-                    let mut interior = 0u8;
-                    if x0_in && y0_in && z0_in { interior |= 1; }
-                    if x1_in && y0_in && z0_in { interior |= 2; }
-                    if x0_in && y1_in && z0_in { interior |= 4; }
-                    if x1_in && y1_in && z0_in { interior |= 8; }
-                    if x0_in && y0_in && z1_in { interior |= 16; }
-                    if x1_in && y0_in && z1_in { interior |= 32; }
-                    if x0_in && y1_in && z1_in { interior |= 64; }
-                    if x1_in && y1_in && z1_in { interior |= 128; }
-                    let avail = interior & !mask;
-                    let mut best_add = avail;
-                    let mut best_cnt = avail.count_ones() + 1;
-                    let mut sub = avail;
-                    while sub != 0 {
-                        let cnt = sub.count_ones();
-                        if cnt <= best_cnt
-                            && MANIFOLD_MASK[(mask | sub) as usize]
-                            && (cnt < best_cnt || sub < best_add)
-                        {
-                            best_cnt = cnt;
-                            best_add = sub;
-                        }
-                        sub = (sub - 1) & avail;
-                    }
+                    let best_add = best_manifold_add(mask, x, y, z);
                     if best_add != 0 {
-                        if best_add & 1 != 0 { inside[idx3(x, y, z)] = true; }
-                        if best_add & 2 != 0 { inside[idx3(x + 1, y, z)] = true; }
-                        if best_add & 4 != 0 { inside[idx3(x, y + 1, z)] = true; }
-                        if best_add & 8 != 0 { inside[idx3(x + 1, y + 1, z)] = true; }
-                        if best_add & 16 != 0 { inside[idx3(x, y, z + 1)] = true; }
-                        if best_add & 32 != 0 { inside[idx3(x + 1, y, z + 1)] = true; }
-                        if best_add & 64 != 0 { inside[idx3(x, y + 1, z + 1)] = true; }
-                        if best_add & 128 != 0 { inside[idx3(x + 1, y + 1, z + 1)] = true; }
-                        changed = true;
+                        let mut bits = best_add;
+                        while bits != 0 {
+                            let ci = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            let (dx, dy, dz) = CORNER_OFFS[ci];
+                            let vx = x + dx;
+                            let vy = y + dy;
+                            let vz = z + dz;
+                            inside[idx3(vx, vy, vz)] = true;
+                            let cx_lo = vx.saturating_sub(1);
+                            let cx_hi = vx.min(nx1 - 1);
+                            let cy_lo = vy.saturating_sub(1);
+                            let cy_hi = vy.min(ny1 - 1);
+                            let cz_lo = vz.saturating_sub(1);
+                            let cz_hi = vz.min(nz1 - 1);
+                            for cz in cz_lo..=cz_hi {
+                                let cz_b = cz * xy1;
+                                for cy in cy_lo..=cy_hi {
+                                    let cy_b = cz_b + cy * nx1;
+                                    for cx in cx_lo..=cx_hi {
+                                        let nb_cid = cy_b + cx;
+                                        if nb_cid < cid {
+                                            dirty_next[nb_cid >> 6] |= 1u64 << (nb_cid & 63);
+                                            any_dirty_next = true;
+                                        } else if nb_cid > cid {
+                                            dirty_cur[nb_cid >> 6] |= 1u64 << (nb_cid & 63);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
-        }
-        if !changed {
-            break;
+            if !any_dirty_next {
+                break;
+            }
         }
     }
 
@@ -282,109 +648,92 @@ pub fn remesh_voxel(mesh: &PolyMesh, voxel_size: f64, op_id: u32) -> Result<Poly
 
     // Flat O(1) cell-to-vertex table (zero HashMap allocations!)
     let mut cell_vert = vec![u32::MAX; nx * ny * nz];
-    const CUBE_EDGES: [(usize, usize); 12] = [
-        (0, 1), (2, 3), (4, 5), (6, 7),
-        (0, 2), (1, 3), (4, 6), (5, 7),
-        (0, 4), (1, 5), (2, 6), (3, 7),
-    ];
+    let sn_ctx = SurfaceNetCtx {
+        inside: &inside,
+        scanlines: &scanlines,
+        scan_y: &scan_y,
+        scan_z: &scan_z,
+        origin,
+        h,
+        nx,
+        ny,
+    };
 
-    for z in 0..(nz - 1) {
-        let pz0 = origin.z + (z as f64) * h;
-        for y in 0..(ny - 1) {
-            let py0 = origin.y + (y as f64) * h;
-            for x in 0..(nx - 1) {
-                let mut mask = 0u8;
-                let c0 = inside[idx3(x, y, z)];
-                let c1 = inside[idx3(x + 1, y, z)];
-                let c2 = inside[idx3(x, y + 1, z)];
-                let c3 = inside[idx3(x + 1, y + 1, z)];
-                let c4 = inside[idx3(x, y, z + 1)];
-                let c5 = inside[idx3(x + 1, y, z + 1)];
-                let c6 = inside[idx3(x, y + 1, z + 1)];
-                let c7 = inside[idx3(x + 1, y + 1, z + 1)];
-                if c0 { mask |= 1; }
-                if c1 { mask |= 2; }
-                if c2 { mask |= 4; }
-                if c3 { mask |= 8; }
-                if c4 { mask |= 16; }
-                if c5 { mask |= 32; }
-                if c6 { mask |= 64; }
-                if c7 { mask |= 128; }
-                if mask == 0 || mask == 255 {
-                    continue;
-                }
-                let px0 = origin.x + (x as f64) * h;
-                let corners = [
-                    Vec3::new(px0, py0, pz0),
-                    Vec3::new(px0 + h, py0, pz0),
-                    Vec3::new(px0, py0 + h, pz0),
-                    Vec3::new(px0 + h, py0 + h, pz0),
-                    Vec3::new(px0, py0, pz0 + h),
-                    Vec3::new(px0 + h, py0, pz0 + h),
-                    Vec3::new(px0, py0 + h, pz0 + h),
-                    Vec3::new(px0 + h, py0 + h, pz0 + h),
-                ];
-                // Sub-voxel exact crossing placement along X, Y, and Z edges using real triangle intersections!
-                let mut sum = Vec3::ZERO;
-                let mut cnt = 0usize;
-                for &(a, b) in &CUBE_EDGES {
-                    if ((mask >> a) & 1) != ((mask >> b) & 1) {
-                        let mut mid = (corners[a] + corners[b]) * 0.5;
-                        let snap = |hits: &[f64], lo: f64, hi: f64, def: f64| -> f64 {
-                            let mut best = def;
-                            let mut best_d = h * 0.6;
-                            for &xh in hits {
-                                if xh >= lo - 1e-9 && xh <= hi + 1e-9 {
-                                    let d = (xh - def).abs();
-                                    if d < best_d {
-                                        best_d = d;
-                                        best = xh;
-                                    }
-                                }
-                            }
-                            best
-                        };
-                        match a ^ b {
-                            1 => {
-                                let dy = (a >> 1) & 1;
-                                let dz = (a >> 2) & 1;
-                                let xs = &scanlines[(z + dz) * ny + (y + dy)];
-                                let mut best = mid.x;
-                                let mut best_d = h * 0.6;
-                                for &(xh, _) in xs {
-                                    if xh >= px0 - 1e-9 && xh <= px0 + h + 1e-9 {
-                                        let d = (xh - mid.x).abs();
-                                        if d < best_d {
-                                            best_d = d;
-                                            best = xh;
-                                        }
-                                    }
-                                }
-                                mid.x = best;
-                            }
-                            2 => {
-                                let dx = a & 1;
-                                let dz = (a >> 2) & 1;
-                                mid.y = snap(&scan_y[(z + dz) * nx + (x + dx)], py0, py0 + h, mid.y);
-                            }
-                            4 => {
-                                let dx = a & 1;
-                                let dy = (a >> 1) & 1;
-                                mid.z = snap(&scan_z[(y + dy) * nx + (x + dx)], pz0, pz0 + h, mid.z);
-                            }
-                            _ => {}
-                        }
-                        sum += mid;
-                        cnt += 1;
+    #[cfg(not(target_arch = "wasm32"))]
+    let parallel_sn = nz >= 16 && max_workers >= 2;
+    #[cfg(target_arch = "wasm32")]
+    let parallel_sn = false;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if parallel_sn {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let n_threads = max_workers.min(nz1);
+        let next_z = AtomicUsize::new(0);
+        let mut thread_out: Vec<Vec<(usize, SliceVerts)>> =
+            (0..n_threads).map(|_| Vec::new()).collect();
+        let sn_ref = &sn_ctx;
+        let next_ref = &next_z;
+        std::thread::scope(|s| {
+            for bucket in &mut thread_out {
+                s.spawn(move || loop {
+                    let z = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if z >= nz1 {
+                        break;
                     }
-                }
-                if cnt > 0 {
-                    let vi = out.add_vert(sum / (cnt as f64));
-                    cell_vert[idx3(x, y, z)] = vi as u32;
-                }
+                    let mut sv = Vec::new();
+                    surface_nets_z_slice(sn_ref, z, &mut sv);
+                    if !sv.is_empty() {
+                        bucket.push((z, sv));
+                    }
+                });
+            }
+        });
+        let mut ordered: Vec<SliceVerts> = (0..nz1).map(|_| Vec::new()).collect();
+        let mut total_v = 0usize;
+        for bucket in thread_out {
+            for (z, sv) in bucket {
+                total_v += sv.len();
+                ordered[z] = sv;
+            }
+        }
+        out.verts.reserve(total_v);
+        for sv in ordered {
+            for (cell_idx, pos) in sv {
+                let vi = out.verts.len();
+                out.verts.push(pos);
+                cell_vert[cell_idx] = vi as u32;
             }
         }
     }
+    if !parallel_sn {
+        let mut sv = Vec::new();
+        for z in 0..nz1 {
+            sv.clear();
+            surface_nets_z_slice(&sn_ctx, z, &mut sv);
+            for &(cell_idx, pos) in &sv {
+                let vi = out.verts.len();
+                out.verts.push(pos);
+                cell_vert[cell_idx] = vi as u32;
+            }
+        }
+    }
+
+    let remesh_tag = Tag::from("remesh");
+    out.faces.reserve(out.verts.len());
+    let mut push_quad = |q: SmallVec<[usize; 4]>| {
+        let lid = out.alloc_lineage();
+        out.faces.push(Face {
+            verts: q,
+            lineage: lid,
+            tags: smallvec![remesh_tag.clone()],
+            op_id,
+            mat_id: 0,
+            uvs: Vec::new(),
+            colors: Vec::new(),
+            surface: None,
+        });
+    };
 
     for z in 1..(nz - 1) {
         for y in 1..(ny - 1) {
@@ -401,7 +750,7 @@ pub fn remesh_voxel(mesh: &PolyMesh, voxel_size: f64, op_id: u32) -> Result<Poly
                         } else {
                             smallvec![v00 as usize, v01 as usize, v11 as usize, v10 as usize]
                         };
-                        out.add_face(q, op_id, Some("remesh"));
+                        push_quad(q);
                     }
                 }
                 if y + 1 < ny && s0 != inside[idx3(x, y + 1, z)] {
@@ -415,7 +764,7 @@ pub fn remesh_voxel(mesh: &PolyMesh, voxel_size: f64, op_id: u32) -> Result<Poly
                         } else {
                             smallvec![v00 as usize, v10 as usize, v11 as usize, v01 as usize]
                         };
-                        out.add_face(q, op_id, Some("remesh"));
+                        push_quad(q);
                     }
                 }
                 if z + 1 < nz && s0 != inside[idx3(x, y, z + 1)] {
@@ -429,7 +778,7 @@ pub fn remesh_voxel(mesh: &PolyMesh, voxel_size: f64, op_id: u32) -> Result<Poly
                         } else {
                             smallvec![v00 as usize, v01 as usize, v11 as usize, v10 as usize]
                         };
-                        out.add_face(q, op_id, Some("remesh"));
+                        push_quad(q);
                     }
                 }
             }
@@ -445,27 +794,67 @@ pub fn remesh_voxel(mesh: &PolyMesh, voxel_size: f64, op_id: u32) -> Result<Poly
     let taubin_mu: f64 = -0.3008;
     let taubin_passes: usize = 2;
     let nv = out.verts.len();
-    let mut nbrs: Vec<Vec<usize>> = vec![Vec::with_capacity(6); nv];
+    let mut nbrs: Vec<SmallVec<[u32; 6]>> = vec![SmallVec::new(); nv];
     for f in &out.faces {
         let k = f.verts.len();
         for i in 0..k {
             let a = f.verts[i];
             let b = f.verts[(i + 1) % k];
-            if !nbrs[a].contains(&b) { nbrs[a].push(b); }
-            if !nbrs[b].contains(&a) { nbrs[b].push(a); }
+            let a32 = a as u32;
+            let b32 = b as u32;
+            if !nbrs[a].contains(&b32) { nbrs[a].push(b32); }
+            if !nbrs[b].contains(&a32) { nbrs[b].push(a32); }
         }
     }
     let mut prev = vec![Vec3::ZERO; nv];
+    #[cfg(not(target_arch = "wasm32"))]
+    let parallel_smooth = nv >= 4096 && max_workers >= 2;
+    #[cfg(target_arch = "wasm32")]
+    let parallel_smooth = false;
+
     for _ in 0..taubin_passes {
         for &factor in &[taubin_lambda, taubin_mu] {
             prev.copy_from_slice(&out.verts);
-            for vi in 0..nv {
-                let nb = &nbrs[vi];
-                if nb.is_empty() { continue; }
-                let mut avg = Vec3::ZERO;
-                for &ni in nb { avg += prev[ni]; }
-                avg = avg / (nb.len() as f64);
-                out.verts[vi] = prev[vi] + (avg - prev[vi]) * factor;
+            #[cfg(not(target_arch = "wasm32"))]
+            if parallel_smooth {
+                let n_threads = max_workers.min(nv);
+                let chunk_len = nv.div_ceil(n_threads);
+                let prev_ref: &[Vec3] = &prev;
+                let nbrs_ref: &[SmallVec<[u32; 6]>] = &nbrs;
+                std::thread::scope(|s| {
+                    for (ci, out_chunk) in out.verts.chunks_mut(chunk_len).enumerate() {
+                        let start = ci * chunk_len;
+                        s.spawn(move || {
+                            for (offset, dst) in out_chunk.iter_mut().enumerate() {
+                                let vi = start + offset;
+                                let nb = &nbrs_ref[vi];
+                                if nb.is_empty() {
+                                    continue;
+                                }
+                                let mut avg = Vec3::ZERO;
+                                for &ni in nb {
+                                    avg += prev_ref[ni as usize];
+                                }
+                                avg = avg / (nb.len() as f64);
+                                *dst = prev_ref[vi] + (avg - prev_ref[vi]) * factor;
+                            }
+                        });
+                    }
+                });
+            }
+            if !parallel_smooth {
+                for (vi, dst) in out.verts.iter_mut().enumerate() {
+                    let nb = &nbrs[vi];
+                    if nb.is_empty() {
+                        continue;
+                    }
+                    let mut avg = Vec3::ZERO;
+                    for &ni in nb {
+                        avg += prev[ni as usize];
+                    }
+                    avg = avg / (nb.len() as f64);
+                    *dst = prev[vi] + (avg - prev[vi]) * factor;
+                }
             }
         }
     }
@@ -484,11 +873,24 @@ pub fn remesh_voxel(mesh: &PolyMesh, voxel_size: f64, op_id: u32) -> Result<Poly
             }
             v_norm.fill(Vec3::ZERO);
             let mut area_sum = 0.0f64;
-            for fi in 0..out.faces.len() {
-                let fa = out.face_area(fi);
-                let fn_ = out.face_normal(fi) * fa;
+            for (fi, f) in out.faces.iter().enumerate() {
+                let (fn_, fa) = if f.verts.len() == 4 {
+                    let v0 = out.verts[f.verts[0]];
+                    let v1 = out.verts[f.verts[1]];
+                    let v2 = out.verts[f.verts[2]];
+                    let v3 = out.verts[f.verts[3]];
+                    let e2 = v2 - v0;
+                    let area_vec = (v1 - v0).cross(e2) + e2.cross(v3 - v0);
+                    let len = area_vec.len();
+                    let fa = 0.5 * len;
+                    let fn_ = if len > 1e-15 { area_vec * 0.5 } else { Vec3::ZERO };
+                    (fn_, fa)
+                } else {
+                    let fa = out.face_area(fi);
+                    (out.face_normal(fi) * fa, fa)
+                };
                 area_sum += fa;
-                for &vi in &out.faces[fi].verts {
+                for &vi in &f.verts {
                     v_norm[vi] += fn_;
                 }
             }

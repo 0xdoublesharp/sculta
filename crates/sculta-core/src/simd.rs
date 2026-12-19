@@ -10,8 +10,8 @@ use std::ops::{Add, Mul, Sub};
 mod imp {
     use core::arch::aarch64::{
         float32x4_t, uint32x4_t, vaddq_f32, vaddvq_u32, vandq_u32, vbslq_f32, vcgeq_f32, vcgtq_f32,
-        vcltq_f32, vdupq_n_f32, vld1q_f32, vld1q_u32, vmaxq_f32, vmaxvq_u32, vminq_f32, vmulq_f32,
-        vorrq_u32, vst1q_f32, vsubq_f32,
+        vcgtq_u32, vcltq_f32, vdupq_n_f32, vdupq_n_u32, vld1q_f32, vld1q_u32, vmaxq_f32, vmaxvq_u32,
+        vminq_f32, vmulq_f32, vorrq_u32, vst1q_f32, vsubq_f32,
     };
 
     #[derive(Clone, Copy, Debug)]
@@ -121,6 +121,16 @@ mod imp {
 
     impl Mask32x4 {
         #[inline]
+        pub fn u32_gt_splat(vals: &[u32; 4], thresh: u32) -> Self {
+            // SAFETY: `vals` holds 4 initialized contiguous `u32` values.
+            let v = unsafe { vld1q_u32(vals.as_ptr()) };
+            // SAFETY: baseline aarch64 NEON unsigned 32-bit lane broadcast.
+            let t = unsafe { vdupq_n_u32(thresh) };
+            // SAFETY: baseline aarch64 NEON unsigned 32-bit `>` comparison.
+            Self(unsafe { vcgtq_u32(v, t) })
+        }
+
+        #[inline]
         pub fn and(self, rhs: Self) -> Self {
             // SAFETY: baseline aarch64 NEON bitwise AND.
             Self(unsafe { vandq_u32(self.0, rhs.0) })
@@ -158,8 +168,8 @@ mod imp {
 mod imp {
     use core::arch::wasm32::{
         f32x4, f32x4_add, f32x4_ge, f32x4_gt, f32x4_lt, f32x4_mul, f32x4_pmax, f32x4_pmin,
-        f32x4_splat, f32x4_sub, i32x4_bitmask, v128, v128_and, v128_any_true, v128_bitselect,
-        v128_load, v128_or, v128_store,
+        f32x4_splat, f32x4_sub, i32x4_bitmask, u32x4_gt, u32x4_splat, v128, v128_and,
+        v128_any_true, v128_bitselect, v128_load, v128_or, v128_store,
     };
 
     #[derive(Clone, Copy, Debug)]
@@ -257,6 +267,13 @@ mod imp {
 
     impl Mask32x4 {
         #[inline]
+        pub fn u32_gt_splat(vals: &[u32; 4], thresh: u32) -> Self {
+            // SAFETY: `vals` holds 16 readable bytes and `v128_load` supports unaligned addresses.
+            let v = unsafe { v128_load(vals.as_ptr().cast::<v128>()) };
+            Self(u32x4_gt(v, u32x4_splat(thresh)))
+        }
+
+        #[inline]
         pub fn and(self, rhs: Self) -> Self {
             Self(v128_and(self.0, rhs.0))
         }
@@ -284,9 +301,10 @@ mod imp {
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod imp {
     use core::arch::x86_64::{
-        __m128, _mm_add_ps, _mm_and_ps, _mm_andnot_ps, _mm_cmpge_ps, _mm_cmpgt_ps, _mm_cmplt_ps,
-        _mm_loadu_ps, _mm_max_ps, _mm_min_ps, _mm_movemask_ps, _mm_mul_ps, _mm_or_ps, _mm_set1_ps,
-        _mm_set_ps, _mm_storeu_ps, _mm_sub_ps,
+        __m128, __m128i, _mm_add_ps, _mm_and_ps, _mm_andnot_ps, _mm_castsi128_ps, _mm_cmpge_ps,
+        _mm_cmpgt_epi32, _mm_cmpgt_ps, _mm_cmplt_ps, _mm_loadu_ps, _mm_loadu_si128, _mm_max_ps,
+        _mm_min_ps, _mm_movemask_ps, _mm_mul_ps, _mm_or_ps, _mm_set1_epi32, _mm_set1_ps,
+        _mm_set_ps, _mm_storeu_ps, _mm_sub_ps, _mm_xor_si128,
     };
 
     #[derive(Clone, Copy, Debug)]
@@ -398,6 +416,22 @@ mod imp {
     }
 
     impl Mask32x4 {
+        #[inline]
+        pub fn u32_gt_splat(vals: &[u32; 4], thresh: u32) -> Self {
+            // SAFETY: `vals` holds 16 readable bytes and `_mm_loadu_si128` supports unaligned loads.
+            let v = unsafe { _mm_loadu_si128(vals.as_ptr().cast::<__m128i>()) };
+            // SAFETY: baseline x86_64 SSE2 32-bit integer broadcast.
+            let bias = unsafe { _mm_set1_epi32(i32::MIN) };
+            // SAFETY: baseline x86_64 SSE2 32-bit integer broadcast.
+            let t = unsafe { _mm_set1_epi32((thresh ^ 0x8000_0000) as i32) };
+            // SAFETY: baseline x86_64 SSE2 bitwise XOR mapping unsigned u32 order to signed i32 order.
+            let vb = unsafe { _mm_xor_si128(v, bias) };
+            // SAFETY: baseline x86_64 SSE2 signed 32-bit `>` comparison.
+            let cmp = unsafe { _mm_cmpgt_epi32(vb, t) };
+            // SAFETY: baseline x86_64 SSE2 zero-cost register cast from `__m128i` to `__m128`.
+            Self(unsafe { _mm_castsi128_ps(cmp) })
+        }
+
         #[inline]
         pub fn and(self, rhs: Self) -> Self {
             // SAFETY: baseline x86_64 SSE bitwise AND.
@@ -575,6 +609,16 @@ mod imp {
 
     impl Mask32x4 {
         #[inline]
+        pub fn u32_gt_splat(vals: &[u32; 4], thresh: u32) -> Self {
+            Self([
+                vals[0] > thresh,
+                vals[1] > thresh,
+                vals[2] > thresh,
+                vals[3] > thresh,
+            ])
+        }
+
+        #[inline]
         pub fn and(self, rhs: Self) -> Self {
             Self([
                 self.0[0] && rhs.0[0],
@@ -682,5 +726,15 @@ mod tests {
             F32x4::load_slice(&buf[1..5]).to_array(),
             [2.0, 3.5, 5.0, 6.5]
         );
+
+        let vals = [0u32, 10, i32::MAX as u32, u32::MAX];
+        assert_eq!(Mask32x4::u32_gt_splat(&vals, 0).bitmask(), 0b1110);
+        assert_eq!(Mask32x4::u32_gt_splat(&vals, 10).bitmask(), 0b1100);
+        assert_eq!(
+            Mask32x4::u32_gt_splat(&vals, i32::MAX as u32).bitmask(),
+            0b1000
+        );
+        assert_eq!(Mask32x4::u32_gt_splat(&vals, 0x8000_0000).bitmask(), 0b1000);
+        assert_eq!(Mask32x4::u32_gt_splat(&vals, u32::MAX).bitmask(), 0b0000);
     }
 }

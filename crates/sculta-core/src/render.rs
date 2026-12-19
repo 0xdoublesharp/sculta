@@ -25,6 +25,8 @@ thread_local! {
         RefCell::new(Framebuffer {
             w: 0,
             h: 0,
+            ox: 0,
+            oy: 0,
             rgb: Vec::new(),
             alpha: Vec::new(),
             zbuf: Vec::new(),
@@ -35,6 +37,9 @@ thread_local! {
 struct Framebuffer {
     w: usize,
     h: usize,
+    /// Global pixel origin of this framebuffer (`(0, 0)` for full frames, `(vp.0, vp.1)` for tiles).
+    ox: usize,
+    oy: usize,
     rgb: Vec<u8>,
     alpha: Vec<u8>,
     zbuf: Vec<f32>,
@@ -45,23 +50,71 @@ struct Framebuffer {
 /// Vertices snap to 1/16 pixel and the edge functions are evaluated in integers, so a pixel
 /// centre on an edge two triangles share is drawn by exactly one of them (a top-left rule).
 /// Testing it in `f32` with a small tolerance let rounding leave such a pixel to neither.
-struct TriCoverage {
-    /// Per edge, for the pixel centres of the current row: a centre x is covered when
-    /// `slope * x >= need`. `step` moves `need` down one row.
-    edges: [(i128, i128, i128); 3],
+enum TriCoverage {
+    /// Fast `i64` path when all snapped vertex coordinates lie within `[-1_000_000, 1_000_000]`.
+    Fast {
+        /// Per edge: `(slope, need, step)` where pixel `x` is covered iff `slope * x >= need`.
+        edges: [(i64, i64, i64); 3],
+    },
+    /// Wide `i128` fallback for extreme off-screen perspective coordinates.
+    Wide {
+        edges: [(i128, i128, i128); 3],
+    },
 }
 
 impl TriCoverage {
     /// Coverage of the triangle, starting at pixel row `y`.
+    #[inline]
     fn new(p0: [f32; 3], p1: [f32; 3], p2: [f32; 3], y: i32) -> Option<Self> {
-        let snap = |p: [f32; 3]| {
-            let fixed = |v: f32| {
-                let v = (f64::from(v) * 16.0).round();
-                (v.abs() < 2f64.powi(50)).then_some(v as i128)
+        let f0x = (f64::from(p0[0]) * 16.0).round();
+        let f0y = (f64::from(p0[1]) * 16.0).round();
+        let f1x = (f64::from(p1[0]) * 16.0).round();
+        let f1y = (f64::from(p1[1]) * 16.0).round();
+        let f2x = (f64::from(p2[0]) * 16.0).round();
+        let f2y = (f64::from(p2[1]) * 16.0).round();
+        const FAST_LIMIT: f64 = 1_000_000.0;
+        if f0x.abs() <= FAST_LIMIT
+            && f0y.abs() <= FAST_LIMIT
+            && f1x.abs() <= FAST_LIMIT
+            && f1y.abs() <= FAST_LIMIT
+            && f2x.abs() <= FAST_LIMIT
+            && f2y.abs() <= FAST_LIMIT
+            && (-100_000..=100_000).contains(&y)
+        {
+            let a = [f0x as i64, f0y as i64];
+            let mut b = [f1x as i64, f1y as i64];
+            let mut c = [f2x as i64, f2y as i64];
+            let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+            if area == 0 {
+                return None;
+            }
+            if area < 0 {
+                std::mem::swap(&mut b, &mut c);
+            }
+            let py = i64::from(y) * 16 + 8;
+            let edge = |from: [i64; 2], to: [i64; 2]| {
+                let d = [to[0] - from[0], to[1] - from[1]];
+                // Of two triangles sharing an edge, each sees it in the opposite direction:
+                // exactly one of them owns the pixel centres lying on it.
+                let owns = d[1] > 0 || (d[1] == 0 && d[0] < 0);
+                // Edge function at the centre of pixel x in row y: k + slope * x.
+                let k = d[0] * (py - from[1]) - d[1] * (8 - from[0]);
+                (-16 * d[1], i64::from(!owns) - k, 16 * d[0])
             };
-            Some([fixed(p[0])?, fixed(p[1])?])
-        };
-        let (a, mut b, mut c) = (snap(p0)?, snap(p1)?, snap(p2)?);
+            return Some(Self::Fast {
+                edges: [edge(b, c), edge(c, a), edge(a, b)],
+            });
+        }
+        Self::new_wide([f0x, f0y], [f1x, f1y], [f2x, f2y], y)
+    }
+
+    #[cold]
+    fn new_wide(f0: [f64; 2], f1: [f64; 2], f2: [f64; 2], y: i32) -> Option<Self> {
+        let limit = 2f64.powi(50);
+        let to_i128 = |v: f64| (v.abs() < limit).then_some(v as i128);
+        let a = [to_i128(f0[0])?, to_i128(f0[1])?];
+        let mut b = [to_i128(f1[0])?, to_i128(f1[1])?];
+        let mut c = [to_i128(f2[0])?, to_i128(f2[1])?];
         let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
         if area == 0 {
             return None;
@@ -72,31 +125,49 @@ impl TriCoverage {
         let py = i128::from(y) * 16 + 8;
         let edge = |from: [i128; 2], to: [i128; 2]| {
             let d = [to[0] - from[0], to[1] - from[1]];
-            // Of two triangles sharing an edge, each sees it in the opposite direction:
-            // exactly one of them owns the pixel centres lying on it.
             let owns = d[1] > 0 || (d[1] == 0 && d[0] < 0);
-            // Edge function at the centre of pixel x in row y: k + slope * x.
             let k = d[0] * (py - from[1]) - d[1] * (8 - from[0]);
             (-16 * d[1], i128::from(!owns) - k, 16 * d[0])
         };
-        Some(Self { edges: [edge(b, c), edge(c, a), edge(a, b)] })
+        Some(Self::Wide {
+            edges: [edge(b, c), edge(c, a), edge(a, b)],
+        })
     }
 
     /// First and last covered pixel column of the current row within `x0..=x1`, then
     /// moves to the next row.
+    #[inline]
     fn next_span(&mut self, x0: i32, x1: i32) -> Option<(usize, usize)> {
-        let (mut lo, mut hi) = (i128::from(x0), i128::from(x1));
-        for (slope, need, step) in &mut self.edges {
-            let (slope, need) = (*slope, std::mem::replace(need, *need - *step));
-            if slope > 0 {
-                lo = lo.max(-Self::floor_div(-need, slope));
-            } else if slope < 0 {
-                hi = hi.min(Self::floor_div(-need, -slope));
-            } else if need > 0 {
-                lo = hi + 1;
+        match self {
+            Self::Fast { edges } => {
+                let (mut lo, mut hi) = (i64::from(x0), i64::from(x1));
+                for (slope, need, step) in edges {
+                    let (slope, need) = (*slope, std::mem::replace(need, *need - *step));
+                    if slope > 0 {
+                        lo = lo.max(-(-need).div_euclid(slope));
+                    } else if slope < 0 {
+                        hi = hi.min((-need).div_euclid(-slope));
+                    } else if need > 0 {
+                        lo = hi + 1;
+                    }
+                }
+                (lo <= hi).then_some((lo as usize, hi as usize))
+            }
+            Self::Wide { edges } => {
+                let (mut lo, mut hi) = (i128::from(x0), i128::from(x1));
+                for (slope, need, step) in edges {
+                    let (slope, need) = (*slope, std::mem::replace(need, *need - *step));
+                    if slope > 0 {
+                        lo = lo.max(-Self::floor_div(-need, slope));
+                    } else if slope < 0 {
+                        hi = hi.min(Self::floor_div(-need, -slope));
+                    } else if need > 0 {
+                        lo = hi + 1;
+                    }
+                }
+                (lo <= hi).then_some((lo as usize, hi as usize))
             }
         }
-        (lo <= hi).then_some((lo as usize, hi as usize))
     }
 
     /// `floor(n / d)` for `d > 0`, in 64-bit arithmetic whenever both fit, as on screen.
@@ -179,35 +250,41 @@ fn raster_order(z0: f32, z1: f32, z2: f32) -> [usize; 3] {
     }
 }
 
+fn fill_studio_gradient(rgb: &mut [u8], w: usize, y_offset: usize, full_h: usize) {
+    let inv_h = 1.0f32 / (full_h.max(1) as f32);
+    // Subtle studio vertical gradient — fill 8 pixels (24 bytes) at a time for SIMD stores
+    for (ty, row) in rgb.chunks_exact_mut(w * 3).enumerate() {
+        let t = (y_offset + ty) as f32 * inv_h;
+        let r = (246.0 - 12.0 * t) as u8;
+        let g = (248.0 - 11.0 * t) as u8;
+        let b = (252.0 - 8.0 * t) as u8;
+        let pat = [
+            r, g, b, r, g, b, r, g, b, r, g, b,
+            r, g, b, r, g, b, r, g, b, r, g, b,
+        ];
+        let mut chunks = row.chunks_exact_mut(24);
+        for dst in &mut chunks {
+            dst.copy_from_slice(&pat);
+        }
+        for dst in chunks.into_remainder().chunks_exact_mut(3) {
+            dst[0] = r;
+            dst[1] = g;
+            dst[2] = b;
+        }
+    }
+}
+
 impl Framebuffer {
     fn reset(&mut self, w: usize, h: usize) {
         self.w = w;
         self.h = h;
+        self.ox = 0;
+        self.oy = 0;
         let rgb_len = w * h * 3;
         if self.rgb.len() != rgb_len {
             self.rgb.resize(rgb_len, 0);
         }
-        let inv_h = 1.0f32 / (h.max(1) as f32);
-        // Subtle studio vertical gradient — fill 8 pixels (24 bytes) at a time for SIMD stores
-        for (y, row) in self.rgb.chunks_exact_mut(w * 3).enumerate() {
-            let t = y as f32 * inv_h;
-            let r = (246.0 - 12.0 * t) as u8;
-            let g = (248.0 - 11.0 * t) as u8;
-            let b = (252.0 - 8.0 * t) as u8;
-            let pat = [
-                r, g, b, r, g, b, r, g, b, r, g, b,
-                r, g, b, r, g, b, r, g, b, r, g, b,
-            ];
-            let mut chunks = row.chunks_exact_mut(24);
-            for dst in &mut chunks {
-                dst.copy_from_slice(&pat);
-            }
-            for dst in chunks.into_remainder().chunks_exact_mut(3) {
-                dst[0] = r;
-                dst[1] = g;
-                dst[2] = b;
-            }
-        }
+        fill_studio_gradient(&mut self.rgb, w, 0, h);
         let z_len = w * h;
         if self.zbuf.len() != z_len {
             self.zbuf.resize(z_len, 2.0);
@@ -216,12 +293,63 @@ impl Framebuffer {
         self.zbuf.fill(2.0);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn new_tile(vp: (i32, i32, i32, i32), full_h: usize, transparent: bool) -> Self {
+        let ox = vp.0 as usize;
+        let oy = vp.1 as usize;
+        let w = (vp.2 - vp.0) as usize;
+        let h = (vp.3 - vp.1) as usize;
+        let mut rgb = vec![0u8; w * h * 3];
+        fill_studio_gradient(&mut rgb, w, oy, full_h);
+        let alpha = if transparent { vec![0u8; w * h] } else { Vec::new() };
+        let zbuf = vec![2.0f32; w * h];
+        Self { w, h, ox, oy, rgb, alpha, zbuf }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn ensure_size(&mut self, w: usize, h: usize, transparent: bool) {
+        self.w = w;
+        self.h = h;
+        self.ox = 0;
+        self.oy = 0;
+        let rgb_len = w * h * 3;
+        if self.rgb.len() != rgb_len {
+            self.rgb.resize(rgb_len, 0);
+        }
+        let z_len = w * h;
+        if self.zbuf.len() != z_len {
+            self.zbuf.resize(z_len, 2.0);
+        }
+        self.alpha.clear();
+        if transparent {
+            self.alpha.resize(z_len, 0);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn blit_tile(&mut self, tile: &Framebuffer, transparent: bool) {
+        for ty in 0..tile.h {
+            let dst_px = (tile.oy + ty) * self.w + tile.ox;
+            let src_px = ty * tile.w;
+            self.rgb[dst_px * 3..(dst_px + tile.w) * 3]
+                .copy_from_slice(&tile.rgb[src_px * 3..(src_px + tile.w) * 3]);
+            self.zbuf[dst_px..dst_px + tile.w]
+                .copy_from_slice(&tile.zbuf[src_px..src_px + tile.w]);
+            if transparent {
+                self.alpha[dst_px..dst_px + tile.w]
+                    .copy_from_slice(&tile.alpha[src_px..src_px + tile.w]);
+            }
+        }
+    }
+
     #[inline]
     fn set_px(&mut self, x: i32, y: i32, r: u8, g: u8, b: u8) {
-        if x < 0 || y < 0 || x >= self.w as i32 || y >= self.h as i32 {
+        let lx = x - self.ox as i32;
+        let ly = y - self.oy as i32;
+        if lx < 0 || ly < 0 || lx >= self.w as i32 || ly >= self.h as i32 {
             return;
         }
-        let idx = (y as usize * self.w + x as usize) * 3;
+        let idx = (ly as usize * self.w + lx as usize) * 3;
         self.rgb[idx] = r;
         self.rgb[idx + 1] = g;
         self.rgb[idx + 2] = b;
@@ -259,6 +387,20 @@ impl Framebuffer {
             return;
         }
 
+        let Some(mut coverage) = TriCoverage::new(p0, p1, p2, y0) else {
+            return;
+        };
+        let mut first_y = y0;
+        let first_span = loop {
+            if let Some(span) = coverage.next_span(x0, x1) {
+                break span;
+            }
+            if first_y == y1 {
+                return;
+            }
+            first_y += 1;
+        };
+
         let sign = area.signum();
         let inv_area_s = 1.0 / abs_area;
 
@@ -279,6 +421,9 @@ impl Framebuffer {
         let w1_row = ((p2[0] - px0) * (p0[1] - py0) - (p0[0] - px0) * (p2[1] - py0)) * sign;
         let w2_row = ((p0[0] - px0) * (p1[1] - py0) - (p1[0] - px0) * (p0[1] - py0)) * sign;
         let mut z_row = z0_s + w1_row * dz_dw1 + w2_row * dz_dw2;
+        for _ in y0..first_y {
+            z_row += dz_dy;
+        }
 
         let c0 = color[0];
         let c1 = color[1];
@@ -287,16 +432,16 @@ impl Framebuffer {
         let dz_dx4 = F32x4::splat(dz_dx * 4.0);
 
         let x0u = x0 as usize;
-        let x1u = x1 as usize;
-        let Some(mut coverage) = TriCoverage::new(p0, p1, p2, y0) else {
-            return;
-        };
-        for y in y0..=y1 {
-            if let Some((sx0, sx1)) = coverage.next_span(x0, x1) {
+        let lx0 = x0u - self.ox;
+        let lx1 = x1 as usize - self.ox;
+        let mut y = first_y;
+        let mut cur_span = Some(first_span);
+        loop {
+            if let Some((sx0, sx1)) = cur_span {
                 let (s0, s1) = (sx0 - x0u, sx1 - x0u);
-                let row = y as usize * self.w;
-                let z_slice = &mut self.zbuf[row + x0u..=row + x1u];
-                let rgb_slice = &mut self.rgb[(row + x0u) * 3..(row + x1u + 1) * 3];
+                let row = (y as usize - self.oy) * self.w;
+                let z_slice = &mut self.zbuf[row + lx0..=row + lx1];
+                let rgb_slice = &mut self.rgb[(row + lx0) * 3..(row + lx1 + 1) * 3];
                 let dxf = s0 as f32;
                 let mut dx = s0;
                 let end = s1 + 1;
@@ -342,6 +487,11 @@ impl Framebuffer {
                 }
             }
             z_row += dz_dy;
+            if y == y1 {
+                break;
+            }
+            y += 1;
+            cur_span = coverage.next_span(x0, x1);
         }
     }
 
@@ -382,6 +532,20 @@ impl Framebuffer {
             return;
         }
 
+        let Some(mut coverage) = TriCoverage::new(p0, p1, p2, y0) else {
+            return;
+        };
+        let mut first_y = y0;
+        let first_span = loop {
+            if let Some(span) = coverage.next_span(x0, x1) {
+                break span;
+            }
+            if first_y == y1 {
+                return;
+            }
+            first_y += 1;
+        };
+
         let sign = area.signum();
         let inv_area_s = 1.0 / abs_area;
 
@@ -395,7 +559,102 @@ impl Framebuffer {
         let dz_dx = e1_dx * dz_dw1 + e2_dx * dz_dw2;
         let dz_dy = e1_dy * dz_dw1 + e2_dy * dz_dw2;
 
-        let paint = paint_frame.and_then(|f| PerspectivePaint::new(f, [p0, p1, p2], [c0, c1, c2], sign));
+        let px0 = x0 as f32 + 0.5;
+        let py0 = y0 as f32 + 0.5;
+        let w1_row = ((p2[0] - px0) * (p0[1] - py0) - (p0[0] - px0) * (p2[1] - py0)) * sign;
+        let w2_row = ((p0[0] - px0) * (p1[1] - py0) - (p1[0] - px0) * (p0[1] - py0)) * sign;
+        let mut z_row = p0[2] + w1_row * dz_dw1 + w2_row * dz_dw2;
+        let dz_dx4 = F32x4::splat(dz_dx * 4.0);
+
+        let x0u = x0 as usize;
+        let lx0 = x0u - self.ox;
+        let lx1 = x1 as usize - self.ox;
+
+        if let Some(paint) =
+            paint_frame.and_then(|f| PerspectivePaint::new(f, [p0, p1, p2], [c0, c1, c2], sign))
+        {
+            for _ in y0..first_y {
+                z_row += dz_dy;
+            }
+            let mut y = first_y;
+            let mut cur_span = Some(first_span);
+            loop {
+                if let Some((sx0, sx1)) = cur_span {
+                    let (s0, s1) = (sx0 - x0u, sx1 - x0u);
+                    let row = (y as usize - self.oy) * self.w;
+                    let z_slice = &mut self.zbuf[row + lx0..=row + lx1];
+                    let rgb_slice = &mut self.rgb[(row + lx0) * 3..(row + lx1 + 1) * 3];
+                    let dxf = s0 as f32;
+                    let mut dx = s0;
+                    let end = s1 + 1;
+                    if dx + 4 <= end {
+                        let mut z_v = F32x4::step_from(z_row + dxf * dz_dx, dz_dx);
+                        while dx + 4 <= end {
+                            let zcur = F32x4::load_slice(&z_slice[dx..dx + 4]);
+                            let pass = z_v.lt(zcur);
+                            let mask = pass.bitmask();
+                            if mask != 0 {
+                                if mask == 0xF {
+                                    z_v.store_slice(&mut z_slice[dx..dx + 4]);
+                                } else {
+                                    F32x4::select(pass, z_v, zcur)
+                                        .store_slice(&mut z_slice[dx..dx + 4]);
+                                }
+                                let [ra, ga, ba] = paint.four(x0u + dx, y);
+                                if mask == 0xF {
+                                    let ci = dx * 3;
+                                    rgb_slice[ci] = ra[0] as u8;
+                                    rgb_slice[ci + 1] = ga[0] as u8;
+                                    rgb_slice[ci + 2] = ba[0] as u8;
+                                    rgb_slice[ci + 3] = ra[1] as u8;
+                                    rgb_slice[ci + 4] = ga[1] as u8;
+                                    rgb_slice[ci + 5] = ba[1] as u8;
+                                    rgb_slice[ci + 6] = ra[2] as u8;
+                                    rgb_slice[ci + 7] = ga[2] as u8;
+                                    rgb_slice[ci + 8] = ba[2] as u8;
+                                    rgb_slice[ci + 9] = ra[3] as u8;
+                                    rgb_slice[ci + 10] = ga[3] as u8;
+                                    rgb_slice[ci + 11] = ba[3] as u8;
+                                } else {
+                                    for lane in 0..4 {
+                                        if (mask & (1 << lane)) != 0 {
+                                            let ci = (dx + lane) * 3;
+                                            rgb_slice[ci] = ra[lane] as u8;
+                                            rgb_slice[ci + 1] = ga[lane] as u8;
+                                            rgb_slice[ci + 2] = ba[lane] as u8;
+                                        }
+                                    }
+                                }
+                            }
+                            z_v = z_v + dz_dx4;
+                            dx += 4;
+                        }
+                    }
+                    if dx < end {
+                        let tf = dx as f32;
+                        let mut z = z_row + tf * dz_dx;
+                        while dx < end {
+                            if z < z_slice[dx] {
+                                z_slice[dx] = z;
+                                let ci = dx * 3;
+                                let rgb = paint.sample(x0u + dx, y);
+                                rgb_slice[ci..ci + 3].copy_from_slice(&rgb.map(|v| v as u8));
+                            }
+                            z += dz_dx;
+                            dx += 1;
+                        }
+                    }
+                }
+                z_row += dz_dy;
+                if y == y1 {
+                    break;
+                }
+                y += 1;
+                cur_span = coverage.next_span(x0, x1);
+            }
+            return;
+        }
+
         let dr_dw1 = (c1[0] - c0[0]) * inv_area_s;
         let dr_dw2 = (c2[0] - c0[0]) * inv_area_s;
         let dr_dx = e1_dx * dr_dw1 + e2_dx * dr_dw2;
@@ -411,33 +670,30 @@ impl Framebuffer {
         let db_dx = e1_dx * db_dw1 + e2_dx * db_dw2;
         let db_dy = e1_dy * db_dw1 + e2_dy * db_dw2;
 
-        let px0 = x0 as f32 + 0.5;
-        let py0 = y0 as f32 + 0.5;
-        let w1_row = ((p2[0] - px0) * (p0[1] - py0) - (p0[0] - px0) * (p2[1] - py0)) * sign;
-        let w2_row = ((p0[0] - px0) * (p1[1] - py0) - (p1[0] - px0) * (p0[1] - py0)) * sign;
-        let mut z_row = p0[2] + w1_row * dz_dw1 + w2_row * dz_dw2;
         let mut r_row = c0[0] + w1_row * dr_dw1 + w2_row * dr_dw2;
         let mut g_row = c0[1] + w1_row * dg_dw1 + w2_row * dg_dw2;
         let mut b_row = c0[2] + w1_row * db_dw1 + w2_row * db_dw2;
+        for _ in y0..first_y {
+            z_row += dz_dy;
+            r_row += dr_dy;
+            g_row += dg_dy;
+            b_row += db_dy;
+        }
 
         let zero4 = F32x4::splat(0.0);
         let c255_4 = F32x4::splat(255.0);
-        let dz_dx4 = F32x4::splat(dz_dx * 4.0);
         let dr_dx4 = F32x4::splat(dr_dx * 4.0);
         let dg_dx4 = F32x4::splat(dg_dx * 4.0);
         let db_dx4 = F32x4::splat(db_dx * 4.0);
 
-        let x0u = x0 as usize;
-        let x1u = x1 as usize;
-        let Some(mut coverage) = TriCoverage::new(p0, p1, p2, y0) else {
-            return;
-        };
-        for y in y0..=y1 {
-            if let Some((sx0, sx1)) = coverage.next_span(x0, x1) {
+        let mut y = first_y;
+        let mut cur_span = Some(first_span);
+        loop {
+            if let Some((sx0, sx1)) = cur_span {
                 let (s0, s1) = (sx0 - x0u, sx1 - x0u);
-                let row = y as usize * self.w;
-                let z_slice = &mut self.zbuf[row + x0u..=row + x1u];
-                let rgb_slice = &mut self.rgb[(row + x0u) * 3..(row + x1u + 1) * 3];
+                let row = (y as usize - self.oy) * self.w;
+                let z_slice = &mut self.zbuf[row + lx0..=row + lx1];
+                let rgb_slice = &mut self.rgb[(row + lx0) * 3..(row + lx1 + 1) * 3];
                 let dxf = s0 as f32;
                 let mut dx = s0;
                 let end = s1 + 1;
@@ -457,10 +713,8 @@ impl Framebuffer {
                                 F32x4::select(pass, z_v, zcur)
                                     .store_slice(&mut z_slice[dx..dx + 4]);
                             }
-                            let [ra, ga, ba] = match &paint {
-                                Some(p) => p.four(x0u + dx, y),
-                                None => [r_v, g_v, b_v].map(|v| v.clamp(zero4, c255_4).to_array()),
-                            };
+                            let [ra, ga, ba] =
+                                [r_v, g_v, b_v].map(|v| v.clamp(zero4, c255_4).to_array());
                             if mask == 0xF {
                                 let ci = dx * 3;
                                 rgb_slice[ci] = ra[0] as u8;
@@ -503,11 +757,9 @@ impl Framebuffer {
                         if z < z_slice[dx] {
                             z_slice[dx] = z;
                             let ci = dx * 3;
-                            let rgb = match &paint {
-                                Some(p) => p.sample(x0u + dx, y),
-                                None => [r, g, b].map(|v| v.clamp(0.0, 255.0)),
-                            };
-                            rgb_slice[ci..ci + 3].copy_from_slice(&rgb.map(|v| v as u8));
+                            rgb_slice[ci] = r.clamp(0.0, 255.0) as u8;
+                            rgb_slice[ci + 1] = g.clamp(0.0, 255.0) as u8;
+                            rgb_slice[ci + 2] = b.clamp(0.0, 255.0) as u8;
                         }
                         z += dz_dx;
                         r += dr_dx;
@@ -521,6 +773,11 @@ impl Framebuffer {
             r_row += dr_dy;
             g_row += dg_dy;
             b_row += db_dy;
+            if y == y1 {
+                break;
+            }
+            y += 1;
+            cur_span = coverage.next_span(x0, x1);
         }
     }
 
@@ -567,6 +824,20 @@ impl Framebuffer {
             return;
         }
 
+        let Some(mut coverage) = TriCoverage::new(p0, p1, p2, y0) else {
+            return;
+        };
+        let mut first_y = y0;
+        let first_span = loop {
+            if let Some(span) = coverage.next_span(x0, x1) {
+                break span;
+            }
+            if first_y == y1 {
+                return;
+            }
+            first_y += 1;
+        };
+
         let sign = area.signum();
         let inv_area_s = 1.0 / abs_area;
 
@@ -604,6 +875,12 @@ impl Framebuffer {
         let mut r_row = c0[0] + w1_row * dr_dw1 + w2_row * dr_dw2;
         let mut g_row = c0[1] + w1_row * dg_dw1 + w2_row * dg_dw2;
         let mut b_row = c0[2] + w1_row * db_dw1 + w2_row * db_dw2;
+        for _ in y0..first_y {
+            z_row += dz_dy;
+            r_row += dr_dy;
+            g_row += dg_dy;
+            b_row += db_dy;
+        }
 
         let zero4 = F32x4::splat(0.0);
         let c255_4 = F32x4::splat(255.0);
@@ -613,16 +890,16 @@ impl Framebuffer {
         let db_dx4 = F32x4::splat(db_dx * 4.0);
 
         let x0u = x0 as usize;
-        let x1u = x1 as usize;
-        let Some(mut coverage) = TriCoverage::new(p0, p1, p2, y0) else {
-            return;
-        };
-        for y in y0..=y1 {
-            if let Some((sx0, sx1)) = coverage.next_span(x0, x1) {
+        let lx0 = x0u - self.ox;
+        let lx1 = x1 as usize - self.ox;
+        let mut y = first_y;
+        let mut cur_span = Some(first_span);
+        loop {
+            if let Some((sx0, sx1)) = cur_span {
                 let (s0, s1) = (sx0 - x0u, sx1 - x0u);
-                let row = y as usize * self.w;
-                let z_slice = &self.zbuf[row + x0u..=row + x1u];
-                let rgb_slice = &mut self.rgb[(row + x0u) * 3..(row + x1u + 1) * 3];
+                let row = (y as usize - self.oy) * self.w;
+                let z_slice = &self.zbuf[row + lx0..=row + lx1];
+                let rgb_slice = &mut self.rgb[(row + lx0) * 3..(row + lx1 + 1) * 3];
                 let dxf = s0 as f32;
                 let mut dx = s0;
                 let end = s1 + 1;
@@ -644,7 +921,7 @@ impl Framebuffer {
                                     let ci = (dx + lane) * 3;
                                     blend_pixel(
                                         &mut rgb_slice[ci..ci + 3],
-                                        self.alpha.get_mut(row + x0u + dx + lane),
+                                        self.alpha.get_mut(row + lx0 + dx + lane),
                                         [ra[lane], ga[lane], ba[lane]],
                                         a,
                                     );
@@ -669,7 +946,7 @@ impl Framebuffer {
                             let ci = dx * 3;
                             blend_pixel(
                                 &mut rgb_slice[ci..ci + 3],
-                                self.alpha.get_mut(row + x0u + dx),
+                                self.alpha.get_mut(row + lx0 + dx),
                                 match &paint {
                                     Some(p) => p.sample(x0u + dx, y),
                                     None => [r, g, b].map(|v| v.clamp(0.0, 255.0)),
@@ -689,6 +966,11 @@ impl Framebuffer {
             r_row += dr_dy;
             g_row += dg_dy;
             b_row += db_dy;
+            if y == y1 {
+                break;
+            }
+            y += 1;
+            cur_span = coverage.next_span(x0, x1);
         }
     }
 
@@ -716,7 +998,7 @@ impl Framebuffer {
                 continue;
             }
             let z = p0[2] + (p1[2] - p0[2]) * t;
-            let pi = y as usize * self.w + x as usize;
+            let pi = (y as usize - self.oy) * self.w + (x as usize - self.ox);
             // In perspective, z(infinity) - z is proportional to 1 / eye distance.
             // Cap the combined bias at 0.35% of that range so that a near object
             // cannot expose distant edges. Keep the original rounding at full bias.
@@ -1190,6 +1472,181 @@ fn project(
     }
 }
 
+struct RenderTri {
+    verts: [usize; 3],
+    blend_slot: usize,
+    face_n: Vec3,
+    corner_n: [Vec3; 3],
+    is_smooth: bool,
+    /// Base colour at each corner, so vertex colours blend across the triangle.
+    base: [[f32; 3]; 3],
+    emissive: [f32; 3],
+    alpha: f32,
+    double_sided: bool,
+}
+
+struct PreparedScene<'a> {
+    mesh: &'a PolyMesh,
+    tris: &'a [RenderTri],
+    blend_faces: &'a [blend::BlendFace],
+    feature_edges: &'a [(usize, usize)],
+    options: PreviewOptions,
+    frame: Option<&'a Frame>,
+}
+
+fn render_single_view(
+    fb: &mut Framebuffer,
+    scene: &PreparedScene<'_>,
+    proj_verts: &mut [[f32; 3]],
+    view: &ViewSpec<'_>,
+) {
+    let (label, cam, vp) = view;
+    let mesh = scene.mesh;
+    let frame = scene.frame;
+    let options = scene.options;
+
+    let ssao_vp = project(&mesh.verts, proj_verts, cam, vp, frame, options.hide_labels);
+    let key_dir = (cam.right * 0.45 + cam.up * 0.65 - cam.fwd * 0.62).normalized();
+    let fill_dir = (-cam.right * 0.6 + cam.up * 0.3 - cam.fwd * 0.5).normalized();
+
+    let paint_frame = |t: &RenderTri| {
+        frame.filter(|f| f.perspective && (t.base[0] != t.base[1] || t.base[1] != t.base[2]))
+    };
+    let depths = blend::depths(mesh, scene.blend_faces, proj_verts);
+    let mut translucent_indices = Vec::new();
+    for (ti, t) in scene.tris.iter().enumerate() {
+        // Backface cull on outward-wound solids unless double_sided (cam.fwd points into scene)
+        let view_dir = match frame {
+            Some(f) if f.perspective => (mesh.verts[t.verts[0]] - f.eye).normalized(),
+            _ => cam.fwd,
+        };
+        let back_facing = t.face_n.dot(view_dir) > 0.05;
+        if back_facing && !t.double_sided {
+            continue;
+        }
+        if t.alpha < 0.995 {
+            let group = scene.blend_faces[t.blend_slot].group;
+            translucent_indices.push((depths[group] as f32, group, ti, back_facing));
+            continue;
+        }
+        let p0 = proj_verts[t.verts[0]];
+        let p1 = proj_verts[t.verts[1]];
+        let p2 = proj_verts[t.verts[2]];
+        let flip = if back_facing { -1.0 } else { 1.0 };
+        if t.is_smooth {
+            let shade = |nv: Vec3, base: [f32; 3]| -> [f32; 3] {
+                let nv = nv * flip;
+                let ndotk = nv.dot(key_dir).max(0.0);
+                let ndotf = nv.dot(fill_dir).max(0.0);
+                let hemi = 0.5 + 0.5 * nv.z;
+                let lum = (0.24 + 0.16 * hemi + 0.52 * ndotk + 0.18 * ndotf) as f32;
+                [
+                    ((base[0] * lum + t.emissive[0]) * 255.0).clamp(0.0, 255.0),
+                    ((base[1] * lum + t.emissive[1]) * 255.0).clamp(0.0, 255.0),
+                    ((base[2] * lum + t.emissive[2]) * 255.0).clamp(0.0, 255.0),
+                ]
+            };
+            fb.raster_tri_gouraud(
+                paint_frame(t),
+                p0,
+                p1,
+                p2,
+                shade(t.corner_n[0], t.base[0]),
+                shade(t.corner_n[1], t.base[1]),
+                shade(t.corner_n[2], t.base[2]),
+                *vp,
+            );
+        } else {
+            let n = t.face_n * flip;
+            let ndotk = n.dot(key_dir).abs();
+            let ndotf = n.dot(fill_dir).max(0.0);
+            let hemi = 0.5 + 0.5 * n.z;
+            let lum = (0.24 + 0.16 * hemi + 0.52 * ndotk + 0.18 * ndotf) as f32;
+            let col = |base: [f32; 3]| {
+                [
+                    ((base[0] * lum + t.emissive[0]) * 255.0).clamp(0.0, 255.0),
+                    ((base[1] * lum + t.emissive[1]) * 255.0).clamp(0.0, 255.0),
+                    ((base[2] * lum + t.emissive[2]) * 255.0).clamp(0.0, 255.0),
+                ]
+            };
+            if t.base[0] == t.base[1] && t.base[1] == t.base[2] {
+                fb.raster_tri(p0, p1, p2, col(t.base[0]).map(|c| c as u8), *vp);
+            } else {
+                let [c0, c1, c2] = t.base.map(col);
+                fb.raster_tri_gouraud(paint_frame(t), p0, p1, p2, c0, c1, c2, *vp);
+            }
+        }
+    }
+
+    if options.transparent {
+        let Framebuffer {
+            w,
+            ox,
+            oy,
+            alpha,
+            zbuf,
+            ..
+        } = fb;
+        let lx0 = vp.0 as usize - *ox;
+        let lx1 = vp.2 as usize - *ox;
+        for y in (vp.1 as usize - *oy)..(vp.3 as usize - *oy) {
+            let row = y * *w + lx0..y * *w + lx1;
+            for (a, &z) in alpha[row.clone()].iter_mut().zip(&zbuf[row]) {
+                *a = if z < 2.0 { 255 } else { 0 };
+            }
+        }
+    }
+
+    // Crisp dark feature edges on opaque geometry
+    let infinity_depth = frame
+        .filter(|f| f.perspective)
+        .map(|f| f.buffer_depth(f64::INFINITY) as f32);
+    for &(a, b) in scene.feature_edges {
+        fb.draw_line_z(proj_verts[a], proj_verts[b], [32, 42, 58], infinity_depth, *vp);
+    }
+
+    // Fast branchless 3x3 depth-discontinuity silhouette & screen-space cavity AO pass
+    apply_ssao_and_silhouettes(fb, ssao_vp);
+
+    // Back-to-front alpha-blended translucent pass (tested against opaque zbuf)
+    if !translucent_indices.is_empty() {
+        translucent_indices.sort_unstable_by(|a, b| {
+            // Keep each patch together even when several share a depth.
+            b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2))
+        });
+        for &(_, _, ti, back_facing) in &translucent_indices {
+            let t = &scene.tris[ti];
+            let flip = if back_facing { -1.0 } else { 1.0 };
+            let p0 = proj_verts[t.verts[0]];
+            let p1 = proj_verts[t.verts[1]];
+            let p2 = proj_verts[t.verts[2]];
+            let shade = |nv: Vec3, base: [f32; 3]| -> [f32; 3] {
+                let nv = nv * flip;
+                let ndotk = nv.dot(key_dir).max(0.0);
+                let ndotf = nv.dot(fill_dir).max(0.0);
+                let hemi = 0.5 + 0.5 * nv.z;
+                let lum = (0.28 + 0.16 * hemi + 0.48 * ndotk + 0.18 * ndotf) as f32;
+                [
+                    ((base[0] * lum + t.emissive[0]) * 255.0).clamp(0.0, 255.0),
+                    ((base[1] * lum + t.emissive[1]) * 255.0).clamp(0.0, 255.0),
+                    ((base[2] * lum + t.emissive[2]) * 255.0).clamp(0.0, 255.0),
+                ]
+            };
+            let n = if t.is_smooth { t.corner_n } else { [t.face_n; 3] };
+            let (c0, c1, c2) = (
+                shade(n[0], t.base[0]),
+                shade(n[1], t.base[1]),
+                shade(n[2], t.base[2]),
+            );
+            fb.raster_tri_blend(paint_frame(t), p0, p1, p2, c0, c1, c2, t.alpha, *vp);
+        }
+    }
+
+    if !options.hide_labels {
+        fb.draw_label(vp.0 + 8, vp.1 + 8, label);
+    }
+}
+
 fn render_framebuffer(
     mesh: &PolyMesh,
     width: usize,
@@ -1202,33 +1659,28 @@ fn render_framebuffer(
         return Err("cannot render empty mesh".into());
     }
 
-    // Pre-extract indexed triangles with face + corner normals & base colors (avoids re-projecting shared verts per face)
-    struct RenderTri {
-        verts: [usize; 3],
-        blend_slot: usize,
-        face_n: Vec3,
-        corner_n: [Vec3; 3],
-        is_smooth: bool,
-        /// Base colour at each corner, so vertex colours blend across the triangle.
-        base: [[f32; 3]; 3],
-        emissive: [f32; 3],
-        alpha: f32,
-        double_sided: bool,
-    }
+    // Pre-extract indexed triangles with face + corner normals & base colors (avoids re-projecting shared verts per face).
+    // Reuse raw face normals computed inside `compute_corner_normals_with_faces` instead of recomputing per face.
+    let (corner_normals, face_normals): (Option<Vec<Vec3>>, Vec<Vec3>) =
+        if mesh.smooth_angle_deg.is_some() {
+            let (cn, fn_vec) = mesh.compute_corner_normals_with_faces();
+            (Some(cn), fn_vec)
+        } else {
+            let fn_vec = (0..mesh.faces.len()).map(|fi| mesh.face_normal(fi)).collect();
+            (None, fn_vec)
+        };
 
-    let corner_normals = if mesh.smooth_angle_deg.is_some() {
-        Some(mesh.compute_corner_normals_flat())
-    } else {
-        None
-    };
-
+    let nv = mesh.verts.len();
     let mut tris: Vec<RenderTri> = Vec::with_capacity(mesh.faces.len() * 2);
     let mut translucent_faces = Vec::new();
-    let mut face_normals: Vec<Vec3> = Vec::with_capacity(mesh.faces.len());
-    let mut edge_runs: Vec<(u64, u32)> = Vec::with_capacity(mesh.faces.len() * 4);
+    let mut edge_lo_start: Vec<u32> = vec![0; nv + 1];
+    let mut raw_edges: Vec<(u32, u32, u32)> = Vec::with_capacity(mesh.faces.len() * 3);
+    let mut corner_offset = 0usize;
     for (fi, f) in mesh.faces.iter().enumerate() {
-        let n = mesh.face_normal(fi);
-        face_normals.push(n);
+        let nv_f = f.verts.len();
+        let face_corner_start = corner_offset;
+        corner_offset += nv_f;
+        let n = face_normals[fi];
         let material = mesh.materials.get(f.mat_id as usize);
         let (base_rgb, emissive_rgb, mut alpha, double_sided) =
             if let Some(mat) = material {
@@ -1251,7 +1703,7 @@ fn render_framebuffer(
                 ([0.66, 0.75, 0.86], [0.0, 0.0, 0.0], 1.0, false)
             };
         let has_mat = material.is_some();
-        let has_colors = !f.colors.is_empty() && f.colors.len() == f.verts.len();
+        let has_colors = !f.colors.is_empty() && f.colors.len() == nv_f;
         if has_colors {
             let inv_n = 1.0 / (f.colors.len() as f32);
             let avg_a = f.colors.iter().map(|c| c[3].clamp(0.0, 1.0) * inv_n).sum::<f32>();
@@ -1270,14 +1722,26 @@ fn render_framebuffer(
             }
         };
         let is_trans = alpha < 0.995;
-        let nv_f = f.verts.len();
         if !is_trans {
-            for i in 0..nv_f {
-                let u = f.verts[i];
-                let v = f.verts[(i + 1) % nv_f];
-                if u != v {
-                    let (lo, hi) = if u < v { (u as u64, v as u64) } else { (v as u64, u as u64) };
-                    edge_runs.push(((lo << 32) | hi, fi as u32));
+            let fi32 = fi as u32;
+            if nv_f == 3 {
+                let (a, b, c) = (f.verts[0], f.verts[1], f.verts[2]);
+                for (u, v) in [(a, b), (b, c), (c, a)] {
+                    if u != v && u < nv && v < nv {
+                        let (lo, hi) = if u < v { (u, v as u32) } else { (v, u as u32) };
+                        edge_lo_start[lo + 1] += 1;
+                        raw_edges.push((lo as u32, hi, fi32));
+                    }
+                }
+            } else {
+                for i in 0..nv_f {
+                    let u = f.verts[i];
+                    let v = f.verts[if i + 1 == nv_f { 0 } else { i + 1 }];
+                    if u != v && u < nv && v < nv {
+                        let (lo, hi) = if u < v { (u, v as u32) } else { (v, u as u32) };
+                        edge_lo_start[lo + 1] += 1;
+                        raw_edges.push((lo as u32, hi, fi32));
+                    }
                 }
             }
         }
@@ -1290,9 +1754,9 @@ fn render_framebuffer(
         }
         // Keep the original corner index for each attribute, even when a vertex is reused.
         if has_colors || corner_normals.is_some() {
-            let normals = corner_normals.as_ref().map(|(all, offsets)| {
-                &all[offsets[fi]..offsets[fi + 1]]
-            });
+            let normals = corner_normals
+                .as_deref()
+                .map(|all| &all[face_corner_start..face_corner_start + nv_f]);
             for corners in mesh.triangulate_face_corners(fi) {
                 let [n0, n1, n2] = normals.map_or([n; 3], |cn| corners.map(|i| cn[i]));
                 let is_smooth = (n0 - n1).len_sq() > 1e-6
@@ -1329,29 +1793,120 @@ fn render_framebuffer(
 
     let blend_faces = blend::prepare(mesh, &face_normals, &translucent_faces);
 
-    // Collect crisp feature edges (respecting smooth_angle_deg so smooth curved surfaces stay clean)
-    edge_runs.sort_unstable_by_key(|&(k, _)| k);
+    // Collect crisp feature edges via O(V + E) counting sort on `lo` vertex (respecting
+    // `smooth_angle_deg` and preserving exact lexicographic `(lo, hi)` edge order).
+    for k in 0..nv {
+        edge_lo_start[k + 1] += edge_lo_start[k];
+    }
+    let mut edge_lo_fill: Vec<u32> = edge_lo_start[..nv].to_vec();
+    let mut grouped_edges: Vec<(u32, u32)> = vec![(0, 0); edge_lo_start[nv] as usize];
+    for &(lo, hi, fi32) in &raw_edges {
+        let slot = edge_lo_fill[lo as usize] as usize;
+        edge_lo_fill[lo as usize] += 1;
+        grouped_edges[slot] = (hi, fi32);
+    }
+    drop(raw_edges);
+
     let edge_angle_deg = mesh.smooth_angle_deg.map(|a| a.clamp(22.0, 89.0)).unwrap_or(22.0);
     let cos_thresh = edge_angle_deg.to_radians().cos();
     let mut feature_edges: Vec<(usize, usize)> = Vec::new();
-    let mut ei = 0usize;
-    while ei < edge_runs.len() {
-        let key = edge_runs[ei].0;
-        let mut ej = ei + 1;
-        while ej < edge_runs.len() && edge_runs[ej].0 == key {
-            ej += 1;
+    for lo in 0..nv {
+        let bucket = &mut grouped_edges[edge_lo_start[lo] as usize..edge_lo_start[lo + 1] as usize];
+        let blen = bucket.len();
+        if blen == 0 {
+            continue;
         }
-        let is_sharp = if ej - ei != 2 {
-            true
-        } else {
-            let n0 = face_normals[edge_runs[ei].1 as usize];
-            let n1 = face_normals[edge_runs[ei + 1].1 as usize];
-            n0.len_sq() > 1e-18 && n1.len_sq() > 1e-18 && n0.dot(n1) < cos_thresh
-        };
-        if is_sharp {
-            feature_edges.push(((key >> 32) as usize, (key & 0xFFFF_FFFF) as usize));
+        if blen > 1 {
+            if blen <= 16 {
+                for i in 1..blen {
+                    let key = bucket[i];
+                    let mut j = i;
+                    while j > 0 && bucket[j - 1].0 > key.0 {
+                        bucket[j] = bucket[j - 1];
+                        j -= 1;
+                    }
+                    bucket[j] = key;
+                }
+            } else {
+                bucket.sort_unstable_by_key(|&(hi, _)| hi);
+            }
         }
-        ei = ej;
+        let mut ei = 0usize;
+        while ei < blen {
+            let hi = bucket[ei].0;
+            let mut ej = ei + 1;
+            while ej < blen && bucket[ej].0 == hi {
+                ej += 1;
+            }
+            let is_sharp = if ej - ei != 2 {
+                true
+            } else {
+                let n0 = face_normals[bucket[ei].1 as usize];
+                let n1 = face_normals[bucket[ei + 1].1 as usize];
+                n0.len_sq() > 1e-18 && n1.len_sq() > 1e-18 && n0.dot(n1) < cos_thresh
+            };
+            if is_sharp {
+                feature_edges.push((lo, hi as usize));
+            }
+            ei = ej;
+        }
+    }
+
+    let scene = PreparedScene {
+        mesh,
+        tris: &tris,
+        blend_faces: &blend_faces,
+        feature_edges: &feature_edges,
+        options,
+        frame,
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if views.len() > 1 {
+        let scene_ref = &scene;
+        let tiles: Vec<Framebuffer> = std::thread::scope(|s| -> Result<Vec<Framebuffer>, String> {
+            let handles: Vec<_> = views[1..]
+                .iter()
+                .map(|view| {
+                    s.spawn(move || {
+                        let mut tile = Framebuffer::new_tile(view.2, height, options.transparent);
+                        let mut proj_verts: Vec<[f32; 3]> = vec![[0.0; 3]; mesh.verts.len()];
+                        render_single_view(&mut tile, scene_ref, &mut proj_verts, view);
+                        tile
+                    })
+                })
+                .collect();
+            let mut tile0 = Framebuffer::new_tile(views[0].2, height, options.transparent);
+            let mut proj_verts0: Vec<[f32; 3]> = vec![[0.0; 3]; mesh.verts.len()];
+            render_single_view(&mut tile0, scene_ref, &mut proj_verts0, &views[0]);
+
+            let mut out = Vec::with_capacity(views.len());
+            out.push(tile0);
+            for h in handles {
+                out.push(
+                    h.join()
+                        .map_err(|_| "quad render worker panicked".to_string())?,
+                );
+            }
+            Ok(out)
+        })?;
+
+        return RENDER_POOL.with(|pool| {
+            let mut fb = pool.borrow_mut();
+            fb.ensure_size(width, height, options.transparent);
+            for tile in &tiles {
+                fb.blit_tile(tile, options.transparent);
+            }
+            if !options.hide_labels {
+                for x in 0..width as i32 {
+                    fb.set_px(x, (height / 2) as i32, 196, 204, 218);
+                }
+                for y in 0..height as i32 {
+                    fb.set_px((width / 2) as i32, y, 196, 204, 218);
+                }
+            }
+            Ok(encode_png(&fb))
+        });
     }
 
     // Reusable per-view projected vertex buffer (each vertex projected ONCE per view)
@@ -1365,134 +1920,8 @@ fn render_framebuffer(
             fb.alpha.resize(width * height, 0);
         }
 
-        for (label, cam, vp) in views {
-            let ssao_vp = project(&mesh.verts, &mut proj_verts, cam, vp, frame, options.hide_labels);
-            let key_dir = (cam.right * 0.45 + cam.up * 0.65 - cam.fwd * 0.62).normalized();
-            let fill_dir = (-cam.right * 0.6 + cam.up * 0.3 - cam.fwd * 0.5).normalized();
-
-            let paint_frame = |t: &RenderTri| {
-                frame.filter(|f| f.perspective && (t.base[0] != t.base[1] || t.base[1] != t.base[2]))
-            };
-            let depths = blend::depths(mesh, &blend_faces, &proj_verts);
-            let mut translucent_indices = Vec::new();
-            for (ti, t) in tris.iter().enumerate() {
-                // Backface cull on outward-wound solids unless double_sided (cam.fwd points into scene)
-                let view_dir = match frame {
-                    Some(f) if f.perspective => (mesh.verts[t.verts[0]] - f.eye).normalized(),
-                    _ => cam.fwd,
-                };
-                let back_facing = t.face_n.dot(view_dir) > 0.05;
-                if back_facing && !t.double_sided {
-                    continue;
-                }
-                if t.alpha < 0.995 {
-                    let group = blend_faces[t.blend_slot].group;
-                    translucent_indices.push((depths[group] as f32, group, ti, back_facing));
-                    continue;
-                }
-                let p0 = proj_verts[t.verts[0]];
-                let p1 = proj_verts[t.verts[1]];
-                let p2 = proj_verts[t.verts[2]];
-                let flip = if back_facing { -1.0 } else { 1.0 };
-                if t.is_smooth {
-                    let shade = |nv: Vec3, base: [f32; 3]| -> [f32; 3] {
-                        let nv = nv * flip;
-                        let ndotk = nv.dot(key_dir).max(0.0);
-                        let ndotf = nv.dot(fill_dir).max(0.0);
-                        let hemi = 0.5 + 0.5 * nv.z;
-                        let lum = (0.24 + 0.16 * hemi + 0.52 * ndotk + 0.18 * ndotf) as f32;
-                        [
-                            ((base[0] * lum + t.emissive[0]) * 255.0).clamp(0.0, 255.0),
-                            ((base[1] * lum + t.emissive[1]) * 255.0).clamp(0.0, 255.0),
-                            ((base[2] * lum + t.emissive[2]) * 255.0).clamp(0.0, 255.0),
-                        ]
-                    };
-                    fb.raster_tri_gouraud(
-                        paint_frame(t),
-                        p0,
-                        p1,
-                        p2,
-                        shade(t.corner_n[0], t.base[0]),
-                        shade(t.corner_n[1], t.base[1]),
-                        shade(t.corner_n[2], t.base[2]),
-                        *vp,
-                    );
-                } else {
-                    let n = t.face_n * flip;
-                    let ndotk = n.dot(key_dir).abs();
-                    let ndotf = n.dot(fill_dir).max(0.0);
-                    let hemi = 0.5 + 0.5 * n.z;
-                    let lum = (0.24 + 0.16 * hemi + 0.52 * ndotk + 0.18 * ndotf) as f32;
-                    let col = |base: [f32; 3]| {
-                        [
-                            ((base[0] * lum + t.emissive[0]) * 255.0).clamp(0.0, 255.0),
-                            ((base[1] * lum + t.emissive[1]) * 255.0).clamp(0.0, 255.0),
-                            ((base[2] * lum + t.emissive[2]) * 255.0).clamp(0.0, 255.0),
-                        ]
-                    };
-                    if t.base[0] == t.base[1] && t.base[1] == t.base[2] {
-                        fb.raster_tri(p0, p1, p2, col(t.base[0]).map(|c| c as u8), *vp);
-                    } else {
-                        let [c0, c1, c2] = t.base.map(col);
-                        fb.raster_tri_gouraud(paint_frame(t), p0, p1, p2, c0, c1, c2, *vp);
-                    }
-                }
-            }
-
-            if options.transparent {
-                let Framebuffer { alpha, zbuf, .. } = &mut *fb;
-                for y in vp.1 as usize..vp.3 as usize {
-                    let row = y * width + vp.0 as usize..y * width + vp.2 as usize;
-                    for (a, &z) in alpha[row.clone()].iter_mut().zip(&zbuf[row]) {
-                        *a = if z < 2.0 { 255 } else { 0 };
-                    }
-                }
-            }
-
-            // Crisp dark feature edges on opaque geometry
-            let infinity_depth = frame
-                .filter(|f| f.perspective)
-                .map(|f| f.buffer_depth(f64::INFINITY) as f32);
-            for &(a, b) in &feature_edges {
-                fb.draw_line_z(proj_verts[a], proj_verts[b], [32, 42, 58], infinity_depth, *vp);
-            }
-
-            // Fast branchless 3x3 depth-discontinuity silhouette & screen-space cavity AO pass
-            apply_ssao_and_silhouettes(&mut fb, ssao_vp);
-
-            // Back-to-front alpha-blended translucent pass (tested against opaque zbuf)
-            if !translucent_indices.is_empty() {
-                translucent_indices.sort_unstable_by(|a, b| {
-                    // Keep each patch together even when several share a depth.
-                    b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2))
-                });
-                for &(_, _, ti, back_facing) in &translucent_indices {
-                    let t = &tris[ti];
-                    let flip = if back_facing { -1.0 } else { 1.0 };
-                    let p0 = proj_verts[t.verts[0]];
-                    let p1 = proj_verts[t.verts[1]];
-                    let p2 = proj_verts[t.verts[2]];
-                    let shade = |nv: Vec3, base: [f32; 3]| -> [f32; 3] {
-                        let nv = nv * flip;
-                        let ndotk = nv.dot(key_dir).max(0.0);
-                        let ndotf = nv.dot(fill_dir).max(0.0);
-                        let hemi = 0.5 + 0.5 * nv.z;
-                        let lum = (0.28 + 0.16 * hemi + 0.48 * ndotk + 0.18 * ndotf) as f32;
-                        [
-                            ((base[0] * lum + t.emissive[0]) * 255.0).clamp(0.0, 255.0),
-                            ((base[1] * lum + t.emissive[1]) * 255.0).clamp(0.0, 255.0),
-                            ((base[2] * lum + t.emissive[2]) * 255.0).clamp(0.0, 255.0),
-                        ]
-                    };
-                    let n = if t.is_smooth { t.corner_n } else { [t.face_n; 3] };
-                    let (c0, c1, c2) = (shade(n[0], t.base[0]), shade(n[1], t.base[1]), shade(n[2], t.base[2]));
-                    fb.raster_tri_blend(paint_frame(t), p0, p1, p2, c0, c1, c2, t.alpha, *vp);
-                }
-            }
-
-            if !options.hide_labels {
-                fb.draw_label(vp.0 + 8, vp.1 + 8, label);
-            }
+        for view in views {
+            render_single_view(&mut fb, &scene, &mut proj_verts, view);
         }
 
         if views.len() > 1 && !options.hide_labels {
@@ -1642,13 +2071,19 @@ pub fn render_view_png(mesh: &PolyMesh, path: &Path, size: usize, view: &str) ->
 
 /// Fast 4-wide SIMD screen-space ambient occlusion (cavity darkening) + outer/step depth silhouette pass.
 fn apply_ssao_and_silhouettes(fb: &mut Framebuffer, vp: (i32, i32, i32, i32)) {
-    let x0 = (vp.0 + 1).max(1) as usize;
-    let x1 = (vp.2 - 1).min(fb.w as i32 - 1) as usize;
-    let y0 = (vp.1 + 1).max(1) as usize;
-    let y1 = (vp.3 - 1).min(fb.h as i32 - 1) as usize;
-    if x0 >= x1 || y0 >= y1 {
+    let ox = fb.ox as i32;
+    let oy = fb.oy as i32;
+    let gx0 = (vp.0 + 1).max(ox + 1);
+    let gx1 = (vp.2 - 1).min(ox + fb.w as i32 - 1);
+    let gy0 = (vp.1 + 1).max(oy + 1);
+    let gy1 = (vp.3 - 1).min(oy + fb.h as i32 - 1);
+    if gx0 >= gx1 || gy0 >= gy1 {
         return;
     }
+    let x0 = (gx0 - ox) as usize;
+    let x1 = (gx1 - ox) as usize;
+    let y0 = (gy0 - oy) as usize;
+    let y1 = (gy1 - oy) as usize;
     let w = fb.w;
     let zbuf = &fb.zbuf;
     let v_1_5 = F32x4::splat(1.5);
@@ -1965,7 +2400,7 @@ pub fn encode_rgb_png_bands(w: usize, rows: usize, repeat: usize, rgb: Vec<u8>) 
         return Err("expected 1–4096 pixels per side and three bytes per pixel".into());
     }
     Ok(encode_rows(&Framebuffer {
-        w, h: rows, rgb, alpha: Vec::new(), zbuf: Vec::new(),
+        w, h: rows, ox: 0, oy: 0, rgb, alpha: Vec::new(), zbuf: Vec::new(),
     }, repeat))
 }
 
@@ -2416,6 +2851,8 @@ mod camera_tests {
         let mut fb_simd = Framebuffer {
             w,
             h,
+            ox: 0,
+            oy: 0,
             rgb: base_rgb.clone(),
             alpha: Vec::new(),
             zbuf: zbuf.clone(),
@@ -2423,6 +2860,8 @@ mod camera_tests {
         let mut fb_scalar = Framebuffer {
             w,
             h,
+            ox: 0,
+            oy: 0,
             rgb: base_rgb,
             alpha: Vec::new(),
             zbuf,

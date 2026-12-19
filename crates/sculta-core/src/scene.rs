@@ -9,6 +9,7 @@ use crate::boolean::{
 use crate::export_opts::{
     export_mesh_with_options, export_mesh_with_options_named, write_glb_bytes_opts_named, ExportSettings, GlbOptions,
 };
+use crate::fast_hash::FastMap;
 use crate::features::{extract_features, MeshFeatures};
 use crate::instancing::{GlbSceneOptions, SceneExportNode, Trs};
 use crate::invariants::{DisplayVolume, MeshInvariants};
@@ -104,6 +105,9 @@ impl CachedPart {
     }
 
     fn self_ix_check(&self) -> OverlapCheck {
+        if self.certs.0 {
+            return OverlapCheck::Clear;
+        }
         *self.self_ix.get_or_init(|| {
             crate::boolean::check_self_intersections(
                 &self.mesh,
@@ -139,6 +143,45 @@ struct ContactMesh<'a> {
 
 // A weak reference keeps the allocation identity unique without retaining
 // removed geometry. Names and revision numbers can both be reused after undo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ContactCacheKey {
+    sources: [usize; 2],
+    // Distinct instances share one prototype `Arc<PolyMesh>`, so include exact transform bits.
+    transforms: [Option<[u64; 10]>; 2],
+}
+
+impl ContactCacheKey {
+    #[inline]
+    fn trs_bits(trs: Option<Trs>) -> Option<[u64; 10]> {
+        let norm = |x: f64| if x == 0.0 { 0.0f64.to_bits() } else { x.to_bits() };
+        trs.map(|t| {
+            [
+                norm(t.translation[0]),
+                norm(t.translation[1]),
+                norm(t.translation[2]),
+                norm(t.rotation[0]),
+                norm(t.rotation[1]),
+                norm(t.rotation[2]),
+                norm(t.rotation[3]),
+                norm(t.scale[0]),
+                norm(t.scale[1]),
+                norm(t.scale[2]),
+            ]
+        })
+    }
+
+    #[inline]
+    fn for_pair(a: &ContactMesh<'_>, b: &ContactMesh<'_>) -> Self {
+        Self {
+            sources: [
+                Arc::as_ptr(a.source) as usize,
+                Arc::as_ptr(b.source) as usize,
+            ],
+            transforms: [Self::trs_bits(a.transform), Self::trs_bits(b.transform)],
+        }
+    }
+}
+
 #[derive(Debug)]
 struct CachedContact {
     sources: [Weak<PolyMesh>; 2],
@@ -228,7 +271,7 @@ pub struct Scene {
     group_pivots: BTreeMap<String, Pivot>,
     group_frames: Arc<crate::import::GroupFrames>,
     instances: BTreeMap<String, InstanceSet>,
-    contact_cache: Arc<Mutex<Vec<CachedContact>>>,
+    contact_cache: Arc<Mutex<FastMap<ContactCacheKey, CachedContact>>>,
     scalars: BTreeMap<String, f64>,
     consumed_operands: BTreeSet<String>,
     /// Live part names in assignment order, newest last.
@@ -1237,20 +1280,30 @@ impl Scene {
         self.export_settings = snap.export_settings;
     }
 
-    /// Execute `f` inside an isolated transaction: commits on `Ok`, rolls back completely on `Err`.
+    /// Returns true if any accepted Boolean in this scene used a perturbed fallback.
+    pub fn is_boolean_approximate(&self) -> bool {
+        self.boolean_approximate
+    }
+
+    /// Execute `f` inside an isolated transaction: commits on `Ok`, rolls back completely on `Err`
+    /// or panic unwind so a caller using `catch_unwind` never observes a half-mutated scene.
     pub fn with_transaction<T, E>(
         &mut self,
         f: impl FnOnce(&mut Self) -> Result<T, E>,
     ) -> Result<T, E> {
         let tx = self.begin_transaction();
-        match f(self) {
-            Ok(val) => {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self))) {
+            Ok(Ok(val)) => {
                 self.commit_transaction(tx);
                 Ok(val)
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 self.abort_transaction(tx);
                 Err(err)
+            }
+            Err(payload) => {
+                self.abort_transaction(tx);
+                std::panic::resume_unwind(payload);
             }
         }
     }
@@ -1581,7 +1634,7 @@ impl Scene {
             } else {
                 None
             };
-            ((si_ok, manifold_ok), (ov, None))
+            ((si_ok, manifold_ok), (ov, si_ok.then_some(OverlapCheck::Clear)))
         };
         if self.parts.contains_key(&name) {
             self.part_order.retain(|part| part != &name);
@@ -1804,15 +1857,32 @@ impl Scene {
                 self.max_faces_per_part
             )));
         }
-        let mut inv = MeshInvariants::compute(&proto);
+        let (mut si_ok, mut manifold_ok) = proto.certificates();
+        let mut inv = MeshInvariants::compute_known(&proto, manifold_ok);
         if inv.boundary_edges == 0 && inv.signed_volume < 0.0 {
             proto.flip_winding();
-            inv = MeshInvariants::compute(&proto);
+            (si_ok, manifold_ok) = proto.certificates();
+            inv = MeshInvariants::compute_known(&proto, manifold_ok);
         }
-        let (overlap, self_ix) = if self.strict_manifold {
-            Self::validate_strict_solid(&name, "instance prototype", &proto, &inv, false)?
+        let (final_certs, (overlap, self_ix)) = if self.strict_manifold {
+            let checks =
+                Self::validate_strict_solid(&name, "instance prototype", &proto, &inv, si_ok)?;
+            let newly_mf = !manifold_ok
+                && inv.watertight
+                && inv.boundary_edges == 0
+                && inv.non_manifold_edges == 0
+                && proto.faces_have_distinct_verts(0);
+            let final_si = si_ok || checks.1 == Some(OverlapCheck::Clear);
+            let final_mf = manifold_ok || newly_mf;
+            proto.add_certificates(final_si && !si_ok, final_mf && newly_mf);
+            ((final_si, final_mf), checks)
         } else {
-            (None, None)
+            let ov = if inv.components <= 1 {
+                Some(OverlapCheck::Clear)
+            } else {
+                None
+            };
+            ((si_ok, manifold_ok), (ov, si_ok.then_some(OverlapCheck::Clear)))
         };
         let clean_group = group.and_then(|g| {
             let s = Self::group_path(&g);
@@ -1853,7 +1923,7 @@ impl Scene {
                 )));
             }
         }
-        let prototype = CachedPart::new(arc_proto, inv, (false, false), overlap, self_ix);
+        let prototype = CachedPart::new(arc_proto, inv, final_certs, overlap, self_ix);
         self.instances.insert(name, InstanceSet {
             prototype: Arc::new(prototype),
             members: entries.into(),
@@ -2736,37 +2806,44 @@ impl Scene {
                 .then_with(|| entries[j1].name.cmp(entries[j2].name))
         });
 
-        // Keep one bounded row per sorted candidate. A changed order can
-        // cause a miss, never a stale result. Concurrent readers can bypass
-        // the cache instead of waiting on an expensive geometry check.
+        // Key cached contacts by `(Arc<PolyMesh> ptrs, transform bits)` so inserting or
+        // renaming a part never invalidates downstream pairs. Weak refs inside each entry
+        // prevent ABA pointer reuse; concurrent readers bypass the lock rather than blocking.
         let mut cache = self.contact_cache.try_lock().ok();
-        if let Some(rows) = &mut cache {
-            rows.truncate(candidate_pairs.len());
+        if let Some(map) = &mut cache {
+            if map.len() > PAIR_BUDGET {
+                map.retain(|_, c| {
+                    c.sources[0].strong_count() > 0 && c.sources[1].strong_count() > 0
+                });
+                if map.len() > PAIR_BUDGET * 2 {
+                    map.clear();
+                }
+            }
         }
         let mut contacts = Vec::new();
-        for (i, (ia, ib)) in candidate_pairs.into_iter().enumerate() {
+        for (ia, ib) in candidate_pairs {
             let a = &entries[ia];
             let b = &entries[ib];
-            let hit = cache.as_ref()
-                .and_then(|rows| rows.get(i))
+            let key = ContactCacheKey::for_pair(a, b);
+            let hit = cache
+                .as_ref()
+                .and_then(|map| map.get(&key))
                 .filter(|c| c.matches(a, b, opts));
             let (kind, dist) = if let Some(c) = hit {
                 c.result
             } else {
                 let result = classify_contact(a.mesh(), b.mesh(), opts.grazing_ratio, opts.contact_tolerance);
-                if let Some(rows) = &mut cache {
-                    let row = CachedContact {
-                        sources: [Arc::downgrade(a.source), Arc::downgrade(b.source)],
-                        transforms: [a.transform, b.transform],
-                        grazing_ratio: opts.grazing_ratio,
-                        tolerance: opts.contact_tolerance,
-                        result,
-                    };
-                    if let Some(slot) = rows.get_mut(i) {
-                        *slot = row;
-                    } else {
-                        rows.push(row);
-                    }
+                if let Some(map) = &mut cache {
+                    map.insert(
+                        key,
+                        CachedContact {
+                            sources: [Arc::downgrade(a.source), Arc::downgrade(b.source)],
+                            transforms: [a.transform, b.transform],
+                            grazing_ratio: opts.grazing_ratio,
+                            tolerance: opts.contact_tolerance,
+                            result,
+                        },
+                    );
                 }
                 result
             };
@@ -3088,5 +3165,21 @@ mod tests {
         ));
         assert!(s_evict.rollback("ckpt_00").is_ok());
         assert_eq!(s_evict.latest_checkpoint_tag(), Some("ckpt_63"));
+    }
+
+    #[test]
+    fn with_transaction_rolls_back_on_panic_unwind() {
+        let mut s = Scene::new();
+        s.add_box("base", 1.0, 1.0, 1.0, Vec3::ZERO).unwrap();
+        let rev_before = s.revision();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _: Result<(), String> = s.with_transaction(|sc| {
+                sc.add_box("transient", 2.0, 2.0, 2.0, Vec3::ZERO).unwrap();
+                panic!("simulated mid-eval panic");
+            });
+        }));
+        assert!(res.is_err(), "panic should propagate after rollback");
+        assert_eq!(s.part_names(), vec!["base"]);
+        assert_eq!(s.revision(), rev_before);
     }
 }

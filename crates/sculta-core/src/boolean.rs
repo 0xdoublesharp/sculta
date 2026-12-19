@@ -24,10 +24,10 @@ mod boxes;
 
 use crate::analytic::SurfaceRef;
 use crate::bvh4::Bvh4;
+use crate::fast_hash::{FastMap, FastSet};
 use crate::math::{Aabb, Vec3};
 use crate::mesh::{Face, LineageId, PolyMesh, Tag};
 use smallvec::SmallVec;
-use std::collections::HashSet;
 use std::f64::consts::PI;
 
 const PLANE_EPS: f64 = 1e-7;
@@ -59,6 +59,16 @@ struct TriMeta {
 }
 
 impl Tri {
+    const DUMMY: Self = Self {
+        v: [Vec3::ZERO; 3],
+        normal: Vec3::ZERO,
+        w: 0.0,
+        aabb: Aabb {
+            min: Vec3::ZERO,
+            max: Vec3::ZERO,
+        },
+    };
+
     #[inline]
     fn centroid(&self) -> Vec3 {
         (self.v[0] + self.v[1] + self.v[2]) * (1.0 / 3.0)
@@ -1448,7 +1458,143 @@ fn split_tri_arrangement(
     true
 }
 
-#[expect(clippy::too_many_arguments, reason = "one side of the split stage, run on two threads")]
+struct CsgSideScratch {
+    cands: Vec<u32>,
+    scratch_a: Vec<(PolyVerts, Aabb)>,
+    scratch_b: Vec<(PolyVerts, Aabb)>,
+    cuts: Vec<CutPlane>,
+    coplanar_cands: Vec<u32>,
+    segs: Vec<(Vec3, Vec3)>,
+    steiner: SmallVec<[Vec3; 16]>,
+    cdt_scratch: crate::cdt::CdtScratch,
+}
+
+impl CsgSideScratch {
+    fn new() -> Self {
+        Self {
+            cands: Vec::with_capacity(32),
+            scratch_a: Vec::with_capacity(16),
+            scratch_b: Vec::with_capacity(16),
+            cuts: Vec::with_capacity(16),
+            coplanar_cands: Vec::with_capacity(8),
+            segs: Vec::with_capacity(32),
+            steiner: SmallVec::new(),
+            cdt_scratch: crate::cdt::CdtScratch::with_capacity(64, 128),
+        }
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "chunk worker of process_csg_side")]
+fn process_csg_chunk(
+    src_tris: &[Tri],
+    src_meta: &[TriMeta],
+    other_tris: &[Tri],
+    other_bvh: &TriBvh,
+    op: BoolOp,
+    is_a: bool,
+    split_len: f64,
+    fz: &Frozen,
+    arrangement: bool,
+    out_tris: &mut Vec<OutTri>,
+    scratch: &mut CsgSideScratch,
+) {
+    let root_bb = other_bvh.root_aabb;
+
+    for (ti, t) in src_tris.iter().enumerate() {
+        // Ultra-fast root-AABB rejection: guaranteed strictly outside opposing solid -> zero BVH/ray work!
+        if !t.aabb.overlaps(&root_bb, 1e-5) {
+            if let Some(flip) = keep_decision(op, is_a, Loc::Outside) {
+                push_out_tri(&src_meta[ti], t.v, flip, out_tris);
+            }
+            continue;
+        }
+        let tm = &src_meta[ti];
+        long_edge_points(t, split_len, &root_bb, fz, &mut scratch.steiner);
+        // Filter 4-wide leaf siblings by their exact triangle AABB before entering arrangement/splitting.
+        scratch.cands.clear();
+        other_bvh.bvh.for_each_aabb_overlap(&t.aabb, 1e-5, |leaf| {
+            for &ci in leaf {
+                if other_tris[ci as usize].aabb.overlaps(&t.aabb, 1e-5) {
+                    scratch.cands.push(ci);
+                }
+            }
+        });
+        if scratch.cands.is_empty() {
+            let loc = if other_bvh.point_inside(other_tris, t.centroid()) {
+                Loc::Inside
+            } else {
+                Loc::Outside
+            };
+            if let Some(flip) = keep_decision(op, is_a, loc) {
+                emit_whole_tri(t, tm, &scratch.steiner, flip, out_tris, &mut scratch.cdt_scratch);
+            }
+            continue;
+        }
+        if arrangement
+            && split_tri_arrangement(
+                t,
+                tm,
+                &scratch.cands,
+                other_tris,
+                other_bvh,
+                op,
+                is_a,
+                &scratch.steiner,
+                out_tris,
+                &mut scratch.segs,
+                &mut scratch.coplanar_cands,
+                &mut scratch.cdt_scratch,
+            )
+        {
+            continue;
+        }
+        subdivide_tri_local(
+            t,
+            &scratch.cands,
+            other_tris,
+            &mut scratch.scratch_a,
+            &mut scratch.scratch_b,
+            &mut scratch.cuts,
+            &mut scratch.coplanar_cands,
+        );
+        if scratch.scratch_a.is_empty() {
+            // No cutting plane intersected `t` — classify `t.centroid()` directly without polygon emission
+            let loc = classify_point_vs_mesh(
+                t.centroid(),
+                t.normal,
+                other_tris,
+                other_bvh,
+                &scratch.coplanar_cands,
+            );
+            if let Some(flip) = keep_decision(op, is_a, loc) {
+                push_out_tri(tm, t.v, flip, out_tris);
+            }
+            continue;
+        }
+        for (poly, _) in &scratch.scratch_a {
+            let mut c = Vec3::ZERO;
+            for &v in poly {
+                c += v;
+            }
+            c = c / (poly.len() as f64);
+            let loc = classify_point_vs_mesh(c, t.normal, other_tris, other_bvh, &scratch.coplanar_cands);
+            if let Some(flip) = keep_decision(op, is_a, loc) {
+                emit_poly_tris(
+                    poly,
+                    t.normal,
+                    flip,
+                    tm.tag_idx,
+                    tm.lineage,
+                    tm.mat_id,
+                    tm.surface,
+                    out_tris,
+                );
+            }
+        }
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "one side of the CSG split stage")]
 fn process_csg_side(
     src_tris: &[Tri],
     src_meta: &[TriMeta],
@@ -1460,87 +1606,77 @@ fn process_csg_side(
     fz: &Frozen,
     arrangement: bool,
 ) -> Vec<OutTri> {
-    let mut out_tris: Vec<OutTri> = Vec::with_capacity(src_tris.len());
-    let mut cands: Vec<u32> = Vec::with_capacity(32);
-    let mut scratch_a: Vec<(PolyVerts, Aabb)> = Vec::with_capacity(16);
-    let mut scratch_b: Vec<(PolyVerts, Aabb)> = Vec::with_capacity(16);
-    let mut cuts: Vec<CutPlane> = Vec::with_capacity(16);
-    let mut coplanar_cands: Vec<u32> = Vec::with_capacity(8);
-    let mut segs: Vec<(Vec3, Vec3)> = Vec::with_capacity(32);
-    let mut steiner: SmallVec<[Vec3; 16]> = SmallVec::new();
-    let mut cdt_scratch = crate::cdt::CdtScratch::with_capacity(64, 128);
-    let root_bb = other_bvh.root_aabb;
-
-    for (ti, t) in src_tris.iter().enumerate() {
-        // Ultra-fast root-AABB rejection: guaranteed strictly outside opposing solid -> zero BVH/ray work!
-        if !t.aabb.overlaps(&root_bb, 1e-5) {
-            if let Some(flip) = keep_decision(op, is_a, Loc::Outside) {
-                push_out_tri(&src_meta[ti], t.v, flip, &mut out_tris);
-            }
-            continue;
-        }
-        let tm = &src_meta[ti];
-        long_edge_points(t, split_len, &root_bb, fz, &mut steiner);
-        other_bvh.query_aabb(&t.aabb, 1e-5, &mut cands);
-        if cands.is_empty() {
-            let loc = if other_bvh.point_inside(other_tris, t.centroid()) {
-                Loc::Inside
-            } else {
-                Loc::Outside
+    #[cfg(not(target_arch = "wasm32"))]
+    if src_tris.len() >= 512 {
+        let n_threads = (src_tris.len() / 256).clamp(1, worker_thread_limit());
+        if n_threads > 1 {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let chunk_size = (src_tris.len() / (n_threads * 4)).clamp(64, 512);
+            let n_chunks = src_tris.len().div_ceil(chunk_size);
+            let next = AtomicUsize::new(0);
+            let worker = || {
+                let mut scratch = CsgSideScratch::new();
+                let mut done: Vec<(usize, Vec<OutTri>)> = Vec::new();
+                loop {
+                    let c = next.fetch_add(1, Ordering::Relaxed);
+                    if c >= n_chunks {
+                        break;
+                    }
+                    let lo = c * chunk_size;
+                    let hi = (lo + chunk_size).min(src_tris.len());
+                    let mut chunk_out = Vec::with_capacity(hi - lo);
+                    process_csg_chunk(
+                        &src_tris[lo..hi],
+                        &src_meta[lo..hi],
+                        other_tris,
+                        other_bvh,
+                        op,
+                        is_a,
+                        split_len,
+                        fz,
+                        arrangement,
+                        &mut chunk_out,
+                        &mut scratch,
+                    );
+                    done.push((c, chunk_out));
+                }
+                done
             };
-            if let Some(flip) = keep_decision(op, is_a, loc) {
-                emit_whole_tri(t, tm, &steiner, flip, &mut out_tris, &mut cdt_scratch);
+            let mut ordered: Vec<Vec<OutTri>> = (0..n_chunks).map(|_| Vec::new()).collect();
+            std::thread::scope(|s| {
+                let handles: Vec<_> = (1..n_threads.min(n_chunks)).map(|_| s.spawn(worker)).collect();
+                let mut finished = worker();
+                for h in handles {
+                    finished.extend(h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)));
+                }
+                for (c, chunk_out) in finished {
+                    ordered[c] = chunk_out;
+                }
+            });
+            let total: usize = ordered.iter().map(Vec::len).sum();
+            let mut out_tris = Vec::with_capacity(total);
+            for chunk_out in ordered {
+                out_tris.extend(chunk_out);
             }
-            continue;
-        }
-        if arrangement
-            && split_tri_arrangement(
-                t,
-                tm,
-                &cands,
-                other_tris,
-                other_bvh,
-                op,
-                is_a,
-                &steiner,
-                &mut out_tris,
-                &mut segs,
-                &mut coplanar_cands,
-                &mut cdt_scratch,
-            )
-        {
-            continue;
-        }
-        subdivide_tri_local(t, &cands, other_tris, &mut scratch_a, &mut scratch_b, &mut cuts, &mut coplanar_cands);
-        if scratch_a.is_empty() {
-            // No cutting plane intersected `t` — classify `t.centroid()` directly without polygon emission
-            let loc = classify_point_vs_mesh(t.centroid(), t.normal, other_tris, other_bvh, &coplanar_cands);
-            if let Some(flip) = keep_decision(op, is_a, loc) {
-                push_out_tri(tm, t.v, flip, &mut out_tris);
-            }
-            continue;
-        }
-        for (poly, _) in &scratch_a {
-            let mut c = Vec3::ZERO;
-            for &v in poly {
-                c += v;
-            }
-            c = c / (poly.len() as f64);
-            let loc = classify_point_vs_mesh(c, t.normal, other_tris, other_bvh, &coplanar_cands);
-            if let Some(flip) = keep_decision(op, is_a, loc) {
-                emit_poly_tris(
-                    poly,
-                    t.normal,
-                    flip,
-                    tm.tag_idx,
-                    tm.lineage,
-                    tm.mat_id,
-                    tm.surface,
-                    &mut out_tris,
-                );
-            }
+            return out_tris;
         }
     }
+
+    let mut out_tris: Vec<OutTri> = Vec::with_capacity(src_tris.len());
+    let mut scratch = CsgSideScratch::new();
+    process_csg_chunk(
+        src_tris,
+        src_meta,
+        other_tris,
+        other_bvh,
+        op,
+        is_a,
+        split_len,
+        fz,
+        arrangement,
+        &mut out_tris,
+        &mut scratch,
+    );
     out_tris
 }
 
@@ -1786,48 +1922,6 @@ impl<'a> PreparedCsgA<'a> {
         let meta_a = &self.meta_a;
         let bvh_a = &self.bvh_a;
 
-        // Only spawn an OS thread for very large meshes (>=8,000 tris) on native targets (never wasm32).
-        #[cfg(not(target_arch = "wasm32"))]
-        let out_tris = if src_a.len() + tris_b.len() >= 8_000 {
-            std::thread::scope(|s| {
-                let h_b = s.spawn(|| {
-                    process_csg_side(
-                        &tris_b,
-                        &meta_b,
-                        tris_a,
-                        bvh_a,
-                        op,
-                        false,
-                        f64::INFINITY,
-                        &NO_FROZEN,
-                        arr,
-                    )
-                });
-                let mut out_a =
-                    process_csg_side(src_a, meta_a, &tris_b, &bvh_b, op, true, split_len, fz, arr);
-                // A panic on the worker side must not turn into a silently missing half of the result.
-                let out_b = h_b.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
-                out_a.extend(out_b);
-                out_a
-            })
-        } else {
-            let mut out_a =
-                process_csg_side(src_a, meta_a, &tris_b, &bvh_b, op, true, split_len, fz, arr);
-            let out_b = process_csg_side(
-                &tris_b,
-                &meta_b,
-                tris_a,
-                bvh_a,
-                op,
-                false,
-                f64::INFINITY,
-                &NO_FROZEN,
-                arr,
-            );
-            out_a.extend(out_b);
-            out_a
-        };
-        #[cfg(target_arch = "wasm32")]
         let out_tris = {
             let mut out_a =
                 process_csg_side(src_a, meta_a, &tris_b, &bvh_b, op, true, split_len, fz, arr);
@@ -2871,7 +2965,7 @@ fn split_touching_solids(mesh: &mut PolyMesh) -> bool {
 
     let mut first_root: Vec<u32> = vec![NONE; nv];
     // New vertex per extra fan, keyed by the fan's DSU root (lookup only, so order-independent).
-    let mut extra: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+    let mut extra: FastMap<u32, usize> = FastMap::default();
     let mut split_any = false;
     for (face, &start) in mesh.faces.iter_mut().zip(&base) {
         for (k, vertex) in face.verts.iter_mut().enumerate() {
@@ -2989,7 +3083,9 @@ fn assemble_clean_mesh(
     if bad == 0 && m.faces.len() > 24 {
         let saved = m.clone();
         let mut changed = simplify_coplanar_mesh(&mut m, fz);
-        changed |= unfold_coplanar_slivers(&mut m, None);
+        if changed {
+            unfold_coplanar_slivers(&mut m, None);
+        }
         if !fz.keys.is_empty() {
             // Localized rebuilds only: a whole-mesh boolean keeps its established triangulation,
             // which later operators (bevel, selectors) are tuned against.
@@ -4256,7 +4352,7 @@ fn eliminate_t_junctions(mesh: &mut PolyMesh, seg_tol: f64, fz: &Frozen) {
             let (lo, hi) = if u < v { (u, v) } else { (v, u) };
             lo < n_v && sat_hi[sat_start[lo] as usize..sat_start[lo + 1] as usize].contains(&(hi as u32))
         };
-        let mut pass_new_dir: HashSet<u64> = HashSet::new();
+        let mut pass_new_dir: FastSet<u64> = FastSet::default();
         let bvh_all = if bverts.len() > 16 {
             Some(PointBvh::build(&mesh.verts, &bverts))
         } else {
@@ -4735,7 +4831,7 @@ fn prune_folded_flaps(mesh: &mut PolyMesh, fz: &Frozen) {
             area2 / max_e < 2e-3
         };
 
-        let mut to_remove: HashSet<usize> = HashSet::new();
+        let mut to_remove: FastSet<usize> = FastSet::default();
         let mut visited = vec![false; nf];
         for seed in 0..nf {
             if visited[seed] || !is_sliver(seed) {
@@ -6392,6 +6488,20 @@ fn tris_overlap_3d(a: &Tri, b: &Tri, scale: f64, distinct_solids: bool) -> bool 
     {
         return false;
     }
+    tris_overlap_3d_with_dists(a, b, s, distinct_solids, da, db)
+}
+
+#[inline]
+fn tris_overlap_3d_with_dists(
+    a: &Tri,
+    b: &Tri,
+    scale: f64,
+    distinct_solids: bool,
+    da: [f64; 3],
+    db: [f64; 3],
+) -> bool {
+    let s = scale.max(1e-9);
+    let plane_eps = 1e-7 * s;
     let line_dir = a.normal.cross(b.normal);
     if line_dir.len_sq() < 1e-6 {
         // Parallel or nearly parallel planes: only count as overlapping if genuinely coplanar
@@ -6998,11 +7108,30 @@ fn si_pair_overlaps(vi: [usize; 3], ti: &Tri, vj: [usize; 3], tj: &Tri) -> bool 
     {
         return false;
     }
-    // `tris_overlap_3d`'s own first test (`tj` strictly on one side of `ti`'s plane, at scale 1):
-    // both this and the weld skip below answer "no overlap", so testing it first only saves time.
+    if !ti.aabb.overlaps(&tj.aabb, SI_AABB_EPS) {
+        return false;
+    }
+    // `tris_overlap_3d`'s own plane separation tests at scale 1: rejecting both planes before the
+    // 9-pair weld skip saves work and feeds the precomputed distances into `tris_overlap_3d_with_dists`.
     let plane_eps = 1e-7;
-    let d = [ti.normal.dot(tj.v[0]) - ti.w, ti.normal.dot(tj.v[1]) - ti.w, ti.normal.dot(tj.v[2]) - ti.w];
-    if (d[0] > plane_eps && d[1] > plane_eps && d[2] > plane_eps) || (d[0] < -plane_eps && d[1] < -plane_eps && d[2] < -plane_eps) {
+    let db = [
+        ti.normal.dot(tj.v[0]) - ti.w,
+        ti.normal.dot(tj.v[1]) - ti.w,
+        ti.normal.dot(tj.v[2]) - ti.w,
+    ];
+    if (db[0] > plane_eps && db[1] > plane_eps && db[2] > plane_eps)
+        || (db[0] < -plane_eps && db[1] < -plane_eps && db[2] < -plane_eps)
+    {
+        return false;
+    }
+    let da = [
+        tj.normal.dot(ti.v[0]) - tj.w,
+        tj.normal.dot(ti.v[1]) - tj.w,
+        tj.normal.dot(ti.v[2]) - tj.w,
+    ];
+    if (da[0] > plane_eps && da[1] > plane_eps && da[2] > plane_eps)
+        || (da[0] < -plane_eps && da[1] < -plane_eps && da[2] < -plane_eps)
+    {
         return false;
     }
     let weld_sq = (1e-5_f64).powi(2);
@@ -7013,49 +7142,109 @@ fn si_pair_overlaps(vi: [usize; 3], ti: &Tri, vj: [usize; 3], tj: &Tri) -> bool 
             }
         }
     }
-    tris_overlap_3d(ti, tj, 1.0, false)
+    tris_overlap_3d_with_dists(ti, tj, 1.0, false, da, db)
 }
 
-#[derive(Clone, Copy)]
-struct IndexedSiTri {
-    id: usize,
-    verts: [usize; 3],
-    tri: Tri,
+#[inline]
+fn aabb_to_f32_6(bb: &Aabb) -> [f32; 6] {
+    [
+        crate::bvh4::f64_to_f32_down(bb.min.x),
+        crate::bvh4::f64_to_f32_down(bb.min.y),
+        crate::bvh4::f64_to_f32_down(bb.min.z),
+        crate::bvh4::f64_to_f32_up(bb.max.x),
+        crate::bvh4::f64_to_f32_up(bb.max.y),
+        crate::bvh4::f64_to_f32_up(bb.max.z),
+    ]
 }
 
-impl IndexedSiTri {
-    fn overlaps(&self, other: &Self) -> bool {
-        // Match the full pass's argument order, including on nearly coplanar pairs.
-        let (a, b) = if self.id < other.id { (self, other) } else { (other, self) };
-        si_pair_overlaps(a.verts, &a.tri, b.verts, &b.tri)
-    }
+#[inline]
+fn aabb_to_f32_6_padded(bb: &Aabb, pad: f64) -> [f32; 6] {
+    [
+        crate::bvh4::f64_to_f32_down(bb.min.x - pad),
+        crate::bvh4::f64_to_f32_down(bb.min.y - pad),
+        crate::bvh4::f64_to_f32_down(bb.min.z - pad),
+        crate::bvh4::f64_to_f32_up(bb.max.x + pad),
+        crate::bvh4::f64_to_f32_up(bb.max.y + pad),
+        crate::bvh4::f64_to_f32_up(bb.max.z + pad),
+    ]
+}
+
+#[inline]
+fn aabb_f32_overlaps(a: &[f32; 6], b: &[f32; 6]) -> bool {
+    a[3] >= b[0] && b[3] >= a[0] && a[4] >= b[1] && b[4] >= a[1] && a[5] >= b[2] && b[5] >= a[2]
+}
+
+#[inline]
+fn vec3_bit_eq(a: Vec3, b: Vec3) -> bool {
+    a.x.to_bits() == b.x.to_bits()
+        && a.y.to_bits() == b.y.to_bits()
+        && a.z.to_bits() == b.z.to_bits()
 }
 
 /// Inclusive ranges in the collapse grid. Geometry outside the original box
 /// maps to its boundary cells so a moving triangle can never escape the index.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 struct SiCells {
-    lo: [usize; 3],
-    hi: [usize; 3],
+    lo: [u8; 3],
+    hi: [u8; 3],
 }
 
 impl SiCells {
-    fn indices(self, dims: [usize; 3], offset: usize) -> impl Iterator<Item = usize> {
-        (self.lo[2]..=self.hi[2]).flat_map(move |z| {
-            (self.lo[1]..=self.hi[1]).flat_map(move |y| {
-                let row = offset + (z * dims[1] + y) * dims[0];
-                (row + self.lo[0])..=(row + self.hi[0])
-            })
-        })
-    }
-
+    #[inline]
     fn count(self) -> usize {
-        (0..3).map(|i| self.hi[i] - self.lo[i] + 1).product()
+        (usize::from(self.hi[0] - self.lo[0]) + 1)
+            * (usize::from(self.hi[1] - self.lo[1]) + 1)
+            * (usize::from(self.hi[2] - self.lo[2]) + 1)
     }
 
+    #[inline]
     fn coarse(self) -> Self {
-        Self { lo: self.lo.map(|v| v / 4), hi: self.hi.map(|v| v / 4) }
+        Self {
+            lo: [self.lo[0] >> 2, self.lo[1] >> 2, self.lo[2] >> 2],
+            hi: [self.hi[0] >> 2, self.hi[1] >> 2, self.hi[2] >> 2],
+        }
     }
+
+    #[inline]
+    fn for_each_bucket(self, dims: [usize; 3], offset: usize, mut f: impl FnMut(usize)) {
+        let d0 = dims[0];
+        let d1 = dims[1];
+        for z in usize::from(self.lo[2])..=usize::from(self.hi[2]) {
+            let z_row = z * d1;
+            for y in usize::from(self.lo[1])..=usize::from(self.hi[1]) {
+                let row = offset + (z_row + y) * d0;
+                for x in usize::from(self.lo[0])..=usize::from(self.hi[0]) {
+                    f(row + x);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn any_bucket(self, dims: [usize; 3], offset: usize, mut f: impl FnMut(usize) -> bool) -> bool {
+        let d0 = dims[0];
+        let d1 = dims[1];
+        for z in usize::from(self.lo[2])..=usize::from(self.hi[2]) {
+            let z_row = z * d1;
+            for y in usize::from(self.lo[1])..=usize::from(self.hi[1]) {
+                let row = offset + (z_row + y) * d0;
+                for x in usize::from(self.lo[0])..=usize::from(self.hi[0]) {
+                    if f(row + x) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct FaceCells {
+    fine: SiCells,
+    coarse: SiCells,
+    small: bool,
+    global: bool,
 }
 
 const FINE_CELL_LIMIT: usize = 64;
@@ -7090,125 +7279,197 @@ impl CollapseGrid {
         Self { origin: frame.point(bb.min), scale, fine, coarse, small_offset, wide_offset, global }
     }
 
+    #[inline]
     fn cells(&self, bb: Aabb, padding: f64) -> SiCells {
-        let cell = |p: Vec3| {
+        let cell = |p: Vec3| -> [u8; 3] {
             let q = p - self.origin;
             let coords = [q.x, q.y, q.z];
             std::array::from_fn(|i| {
-                ((coords[i] * self.scale[i]) as usize).min(self.fine[i] - 1)
+                (((coords[i] * self.scale[i]) as usize).min(self.fine[i] - 1)) as u8
             })
         };
         let pad = Vec3::splat(padding);
         SiCells { lo: cell(bb.min - pad), hi: cell(bb.max + pad) }
     }
 
-    fn storage_buckets(&self, bb: Aabb) -> impl Iterator<Item = usize> {
+    #[inline]
+    fn storage_cells(&self, bb: Aabb) -> FaceCells {
         let fine = self.cells(bb, 0.0);
         let coarse = fine.coarse();
         let small = fine.count() <= FINE_CELL_LIMIT;
         // Even a cap spanning an entire plane fits in <= 16 * 16 coarse cells.
         let global = coarse.count() > 512;
-        let offset = if small { self.small_offset } else { self.wide_offset };
-        let dims = self.fine;
-        let coarse_dims = self.coarse;
-        small.then_some(fine).into_iter().flat_map(move |c| c.indices(dims, 0))
-            .chain((!global).then_some(coarse).into_iter().flat_map(move |c| c.indices(coarse_dims, offset)))
-            .chain(global.then_some(self.global))
+        FaceCells {
+            fine: if small { fine } else { SiCells::default() },
+            coarse: if global { SiCells::default() } else { coarse },
+            small,
+            global,
+        }
     }
 
-    fn query_buckets(&self, bb: Aabb, padding: f64) -> impl Iterator<Item = usize> {
-        let fine = self.cells(bb, padding);
-        let coarse = fine.coarse();
-        let small_faces = if fine.count() <= FINE_CELL_LIMIT {
-            fine.indices(self.fine, 0)
+    #[inline]
+    fn for_each_storage_bucket(&self, fc: FaceCells, mut f: impl FnMut(usize)) {
+        if fc.small {
+            fc.fine.for_each_bucket(self.fine, 0, &mut f);
+        }
+        if !fc.global {
+            let offset = if fc.small { self.small_offset } else { self.wide_offset };
+            fc.coarse.for_each_bucket(self.coarse, offset, &mut f);
         } else {
-            coarse.indices(self.coarse, self.small_offset)
+            f(self.global);
+        }
+    }
+
+    #[inline]
+    fn any_query_bucket(&self, fine: SiCells, mut f: impl FnMut(usize) -> bool) -> bool {
+        let coarse = fine.coarse();
+        let hit_small = if fine.count() <= FINE_CELL_LIMIT {
+            fine.any_bucket(self.fine, 0, &mut f)
+        } else {
+            coarse.any_bucket(self.coarse, self.small_offset, &mut f)
         };
-        small_faces.chain(coarse.indices(self.coarse, self.wide_offset))
-            .chain(std::iter::once(self.global))
+        if hit_small {
+            return true;
+        }
+        if coarse.any_bucket(self.coarse, self.wide_offset, &mut f) {
+            return true;
+        }
+        f(self.global)
     }
 }
 
-/// Each membership links a bucket slot to a face slot and vice versa, so a
-/// swap-removal can repair the displaced face's link in constant time.
+/// Inline bucket entry: keeps the candidate id and outward-rounded `f32` AABB contiguous so
+/// bucket scans stream sequentially in L1 and reject ~95% of entries with zero random lookups.
+#[derive(Clone, Copy)]
+struct BucketEntry {
+    id: u32,
+    aabb: [f32; 6],
+}
+
+/// SoA spatial index for incremental edge-collapse self-intersection checks.
+///
+/// Inline `BucketEntry` AABBs reject almost all candidates during sequential bucket scans before
+/// any random lookup into `visited`, `face_verts`, or cold `face_tris`; parallel `bucket_links` +
+/// `memberships` keep bucket swap-removal O(1).
 pub(crate) struct CollapseIndex {
     frame: SiFrame,
     grid: CollapseGrid,
-    faces: Vec<Option<IndexedSiTri>>,
-    buckets: Vec<Vec<(usize, usize)>>,
-    memberships: Vec<Vec<(usize, usize)>>,
-    visited: Vec<u64>,
-    query: u64,
+    face_verts: Vec<[u32; 3]>,
+    face_tris: Vec<Tri>,
+    face_alive: Vec<bool>,
+    face_cells: Vec<FaceCells>,
+    memberships: Vec<SmallVec<[(u32, u32); 6]>>,
+    buckets: Vec<Vec<BucketEntry>>,
+    bucket_links: Vec<Vec<u32>>,
+    visited: Vec<u32>,
+    stamp: u32,
+    patch_scratch: Vec<(usize, [u32; 3], Tri, [f32; 6])>,
 }
 
 impl CollapseIndex {
     pub(crate) fn new(
         bb: Aabb,
         points: &[Vec3],
-        triangles: impl ExactSizeIterator<Item = [usize; 3]>,
+        triangles: impl ExactSizeIterator<Item = [u32; 3]>,
     ) -> Option<Self> {
         let frame = SiFrame::new(bb)?;
         let len = triangles.len();
         let grid = CollapseGrid::new(frame, bb, len);
+        let n_buckets = grid.global + 1;
         let mut index = Self {
             frame,
-            buckets: vec![Vec::new(); grid.global + 1],
+            buckets: vec![Vec::new(); n_buckets],
+            bucket_links: vec![Vec::new(); n_buckets],
             grid,
-            faces: vec![None; len],
-            memberships: vec![Vec::new(); len],
+            face_verts: vec![[0; 3]; len],
+            face_tris: vec![Tri::DUMMY; len],
+            face_alive: vec![false; len],
+            face_cells: vec![FaceCells::default(); len],
+            memberships: vec![SmallVec::new(); len],
             visited: vec![0; len],
-            query: 0,
+            stamp: 0,
+            patch_scratch: Vec::with_capacity(16),
         };
         for (id, verts) in triangles.enumerate() {
-            if let Some(tri) = frame.triangle(verts.map(|vi| points[vi])) {
-                index.replace(id, Some(IndexedSiTri { id, verts, tri }));
+            if let Some(tri) = frame.triangle(verts.map(|vi| points[vi as usize])) {
+                index.replace(id, Some((verts, tri)));
             }
         }
         Some(index)
     }
 
-    fn hits_unchanged(&mut self, face: &IndexedSiTri, u: usize, v: usize) -> bool {
-        let pad = 2.0 * SI_AABB_EPS;
-        self.query = self.query.wrapping_add(1);
-        if self.query == 0 {
-            self.visited.fill(0);
-            self.query = 1;
+    #[inline]
+    fn bump_stamp(stamp: &mut u32, visited: &mut [u32]) -> u32 {
+        if *stamp == u32::MAX {
+            visited.fill(0);
+            *stamp = 1;
+        } else {
+            *stamp += 1;
         }
-        for cell in self.grid.query_buckets(face.tri.aabb, pad) {
-            for &(id, _) in &self.buckets[cell] {
-                if self.visited[id] == self.query {
-                    continue;
-                }
-                self.visited[id] = self.query;
-                if let Some(old) = &self.faces[id] {
-                    if !old.verts.contains(&u) && !old.verts.contains(&v)
-                        && old.tri.aabb.overlaps(&face.tri.aabb, pad) && face.overlaps(old)
-                    {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
+        *stamp
     }
 
-    fn replace(&mut self, id: usize, face: Option<IndexedSiTri>) {
-        while let Some((cell, slot)) = self.memberships[id].pop() {
+    fn remove_from_buckets(&mut self, id: usize) {
+        while let Some((cell_u32, slot_u32)) = self.memberships[id].pop() {
+            let cell = cell_u32 as usize;
+            let slot = slot_u32 as usize;
             let bucket = &mut self.buckets[cell];
+            let links = &mut self.bucket_links[cell];
             bucket.swap_remove(slot);
-            if let Some(&(moved, link)) = bucket.get(slot) {
-                self.memberships[moved][link].1 = slot;
+            links.swap_remove(slot);
+            if slot < bucket.len() {
+                let moved = bucket[slot].id as usize;
+                let link = links[slot] as usize;
+                self.memberships[moved][link].1 = slot_u32;
             }
         }
-        if let Some(new) = &face {
-            let links = &mut self.memberships[id];
-            for cell in self.grid.storage_buckets(new.tri.aabb) {
-                let bucket = &mut self.buckets[cell];
-                bucket.push((id, links.len()));
-                links.push((cell, bucket.len() - 1));
+    }
+
+    fn insert_into_buckets(&mut self, id: usize, fc: FaceCells, aabb: [f32; 6]) {
+        let entry = BucketEntry { id: id as u32, aabb };
+        let mems = &mut self.memberships[id];
+        let buckets = &mut self.buckets;
+        let bucket_links = &mut self.bucket_links;
+        self.grid.for_each_storage_bucket(fc, |cell| {
+            let link_idx = mems.len() as u32;
+            let bucket = &mut buckets[cell];
+            let slot = bucket.len() as u32;
+            bucket.push(entry);
+            bucket_links[cell].push(link_idx);
+            mems.push((cell as u32, slot));
+        });
+    }
+
+    fn replace(&mut self, id: usize, face: Option<([u32; 3], Tri)>) {
+        match face {
+            None => {
+                if self.face_alive[id] {
+                    self.remove_from_buckets(id);
+                    self.face_alive[id] = false;
+                }
+            }
+            Some((verts, tri)) => {
+                let new_cells = self.grid.storage_cells(tri.aabb);
+                let new_aabb = aabb_to_f32_6(&tri.aabb);
+                if self.face_alive[id] && new_cells == self.face_cells[id] {
+                    // Same cell occupancy: update face data and inline bucket AABBs in place.
+                    self.face_verts[id] = verts;
+                    self.face_tris[id] = tri;
+                    for &(cell_u32, slot_u32) in &self.memberships[id] {
+                        self.buckets[cell_u32 as usize][slot_u32 as usize].aabb = new_aabb;
+                    }
+                    return;
+                }
+                if self.face_alive[id] {
+                    self.remove_from_buckets(id);
+                }
+                self.face_verts[id] = verts;
+                self.face_tris[id] = tri;
+                self.face_cells[id] = new_cells;
+                self.face_alive[id] = true;
+                self.insert_into_buckets(id, new_cells, new_aabb);
             }
         }
-        self.faces[id] = face;
     }
 
     /// Check the patch against unchanged geometry before committing it. Every
@@ -7219,32 +7480,176 @@ impl CollapseIndex {
         v: usize,
         new_p: Vec3,
         points: &[Vec3],
-        incident: impl Iterator<Item = (usize, [usize; 3])>,
+        incident: impl Iterator<Item = (usize, [u32; 3])>,
     ) -> bool {
-        let mut patch: Vec<IndexedSiTri> = Vec::new();
+        let u32_u = u as u32;
+        let u32_v = v as u32;
+        let stay_u = vec3_bit_eq(new_p, points[u]);
+        let stay_v = vec3_bit_eq(new_p, points[v]);
+        let pad = 2.0 * SI_AABB_EPS;
+
+        self.patch_scratch.clear();
         let mut removed = SmallVec::<[usize; 2]>::new();
+        let mut reindex_v = SmallVec::<[(usize, [u32; 3]); 16]>::new();
+        let mut patch_bb = Aabb::empty();
+
+        // Build all moving surviving patch faces first so degenerate faces bail out before touching the grid.
         for (id, verts) in incident {
-            if verts.contains(&u) && verts.contains(&v) {
+            let has_u = verts[0] == u32_u || verts[1] == u32_u || verts[2] == u32_u;
+            let has_v = verts[0] == u32_v || verts[1] == u32_v || verts[2] == u32_v;
+            if has_u && has_v {
                 if !removed.contains(&id) {
                     removed.push(id);
                 }
                 continue;
             }
-            let verts = verts.map(|vi| if vi == v { u } else { vi });
-            let coords = verts.map(|vi| if vi == u { new_p } else { points[vi] });
-            let Some(tri) = self.frame.triangle(coords) else { return false };
-            let face = IndexedSiTri { id, verts, tri };
-            if self.hits_unchanged(&face, u, v) {
-                return false;
+            // Stationary face skip: when `new_p` is bitwise identical to the kept endpoint, faces
+            // whose 3 vertex coordinates are unchanged already pass every unchanged-mesh check.
+            if has_u && stay_u {
+                if !self.face_alive[id] {
+                    return false;
+                }
+                continue;
             }
-            patch.push(face);
+            if has_v && stay_v {
+                if !self.face_alive[id] {
+                    return false;
+                }
+                let new_verts = verts.map(|vi| if vi == u32_v { u32_u } else { vi });
+                reindex_v.push((id, new_verts));
+                continue;
+            }
+            let new_verts = verts.map(|vi| if vi == u32_v { u32_u } else { vi });
+            let coords = new_verts.map(|vi| if vi == u32_u { new_p } else { points[vi as usize] });
+            let Some(tri) = self.frame.triangle(coords) else {
+                return false;
+            };
+            patch_bb.min = patch_bb.min.min(tri.aabb.min);
+            patch_bb.max = patch_bb.max.max(tri.aabb.max);
+            let padded_f32 = aabb_to_f32_6_padded(&tri.aabb, pad);
+            self.patch_scratch.push((id, new_verts, tri, padded_f32));
         }
+
+        if !self.patch_scratch.is_empty() {
+            let union_fine = self.grid.cells(patch_bb, pad);
+            if union_fine.count() <= FINE_CELL_LIMIT {
+                let patch_bb_f32 = aabb_to_f32_6_padded(&patch_bb, pad);
+                let stamp = Self::bump_stamp(&mut self.stamp, &mut self.visited);
+                let visited = &mut self.visited;
+                let buckets = &self.buckets;
+                let face_verts = &self.face_verts;
+                let face_tris = &self.face_tris;
+                let patch = &self.patch_scratch;
+                let hit = self.grid.any_query_bucket(union_fine, |cell| {
+                    for entry in &buckets[cell] {
+                        // Sequential L1 prefilter: rejects ~95% of bucket entries with zero random lookups.
+                        if !aabb_f32_overlaps(&entry.aabb, &patch_bb_f32) {
+                            continue;
+                        }
+                        let cand = entry.id as usize;
+                        if visited[cand] == stamp {
+                            continue;
+                        }
+                        visited[cand] = stamp;
+                        let cv = face_verts[cand];
+                        if cv[0] == u32_u
+                            || cv[1] == u32_u
+                            || cv[2] == u32_u
+                            || cv[0] == u32_v
+                            || cv[1] == u32_v
+                            || cv[2] == u32_v
+                        {
+                            continue;
+                        }
+                        for &(pid, pv, ref ptri, ref paabb) in patch {
+                            if !aabb_f32_overlaps(&entry.aabb, paabb) {
+                                continue;
+                            }
+                            let ctri = &face_tris[cand];
+                            if !ctri.aabb.overlaps(&ptri.aabb, pad) {
+                                continue;
+                            }
+                            let pv_usize = [pv[0] as usize, pv[1] as usize, pv[2] as usize];
+                            let cv_usize = [cv[0] as usize, cv[1] as usize, cv[2] as usize];
+                            let overlaps = if pid < cand {
+                                si_pair_overlaps(pv_usize, ptri, cv_usize, ctri)
+                            } else {
+                                si_pair_overlaps(cv_usize, ctri, pv_usize, ptri)
+                            };
+                            if overlaps {
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                });
+                if hit {
+                    return false;
+                }
+            } else {
+                let visited = &mut self.visited;
+                let stamp_ref = &mut self.stamp;
+                let buckets = &self.buckets;
+                let face_verts = &self.face_verts;
+                let face_tris = &self.face_tris;
+                for &(pid, pv, ref ptri, ref paabb) in &self.patch_scratch {
+                    let stamp = Self::bump_stamp(stamp_ref, visited);
+                    let face_fine = self.grid.cells(ptri.aabb, pad);
+                    let pv_usize = [pv[0] as usize, pv[1] as usize, pv[2] as usize];
+                    let hit = self.grid.any_query_bucket(face_fine, |cell| {
+                        for entry in &buckets[cell] {
+                            if !aabb_f32_overlaps(&entry.aabb, paabb) {
+                                continue;
+                            }
+                            let cand = entry.id as usize;
+                            if visited[cand] == stamp {
+                                continue;
+                            }
+                            visited[cand] = stamp;
+                            let cv = face_verts[cand];
+                            if cv[0] == u32_u
+                                || cv[1] == u32_u
+                                || cv[2] == u32_u
+                                || cv[0] == u32_v
+                                || cv[1] == u32_v
+                                || cv[2] == u32_v
+                            {
+                                continue;
+                            }
+                            let ctri = &face_tris[cand];
+                            if !ctri.aabb.overlaps(&ptri.aabb, pad) {
+                                continue;
+                            }
+                            let cv_usize = [cv[0] as usize, cv[1] as usize, cv[2] as usize];
+                            let overlaps = if pid < cand {
+                                si_pair_overlaps(pv_usize, ptri, cv_usize, ctri)
+                            } else {
+                                si_pair_overlaps(cv_usize, ctri, pv_usize, ptri)
+                            };
+                            if overlaps {
+                                return true;
+                            }
+                        }
+                        false
+                    });
+                    if hit {
+                        return false;
+                    }
+                }
+            }
+        }
+
         for id in removed {
             self.replace(id, None);
         }
-        for face in patch {
-            self.replace(face.id, Some(face));
+        for (id, new_verts) in reindex_v {
+            self.face_verts[id] = new_verts;
         }
+        let mut patch = std::mem::take(&mut self.patch_scratch);
+        for (id, verts, tri, _) in patch.drain(..) {
+            self.replace(id, Some((verts, tri)));
+        }
+        self.patch_scratch = patch;
         true
     }
 }
@@ -7529,7 +7934,6 @@ pub(crate) fn certify_from_operand(prev: &PolyMesh, prev_certified: bool, res: &
 }
 
 fn self_intersection_pass(mesh: &PolyMesh, frame: Option<[Vec3; 3]>, budget: u64) -> (OverlapCheck, Option<Vec3>) {
-    let mut work: u64 = 0;
     if mesh.faces.len() < 2 {
         return (OverlapCheck::Clear, None);
     }
@@ -7543,7 +7947,6 @@ fn self_intersection_pass(mesh: &PolyMesh, frame: Option<[Vec3; 3]>, budget: u64
             None => q,
         }
     };
-    let aabb_eps = SI_AABB_EPS;
 
     let mut tris: Vec<Tri> = Vec::with_capacity(mesh.faces.len() * 2);
     let mut tri_v: Vec<[usize; 3]> = Vec::with_capacity(mesh.faces.len() * 2);
@@ -7565,35 +7968,194 @@ fn self_intersection_pass(mesh: &PolyMesh, frame: Option<[Vec3; 3]>, budget: u64
         return (OverlapCheck::Clear, None);
     }
     let bvh = TriBvh::build(&tris);
-    let mut hits: Vec<u32> = Vec::with_capacity(32);
 
-    for i in 0..nt {
-        let vi = tri_v[i];
-        let ti = &tris[i];
-        bvh.query_aabb(&ti.aabb, aabb_eps, &mut hits);
-        work = work.saturating_add(hits.len() as u64 + 1);
-        if work > budget {
-            return (OverlapCheck::Unverified, None);
+    // The scan visits triangles in index order and stops at the first one that either exhausts
+    // the budget or overlaps a later triangle. Cut into runs it gives the same answer on any
+    // number of threads: each run reports its own visits and first overlap, and the runs are
+    // then read back in order against the running total (`si_resolve_runs`).
+    #[cfg(not(target_arch = "wasm32"))]
+    let runs = {
+        let threads = si_scan_threads(nt);
+        if threads > 1 {
+            si_scan_runs_parallel(&tris, &tri_v, &bvh, budget, threads)
+        } else {
+            vec![Some(si_scan_run(&tris, &tri_v, &bvh, 0..nt, budget))]
         }
-        for &j_u32 in &hits {
-            let j = j_u32 as usize;
-            if j <= i {
-                continue;
-            }
-            let vj = tri_v[j];
-            if si_pair_overlaps(vi, ti, vj, &tris[j]) {
-                let witness = (mesh.verts[vi[0]]
-                    + mesh.verts[vi[1]]
-                    + mesh.verts[vi[2]]
-                    + mesh.verts[vj[0]]
-                    + mesh.verts[vj[1]]
-                    + mesh.verts[vj[2]])
-                    * (1.0 / 6.0);
-                return (OverlapCheck::Overlap, Some(witness));
-            }
+    };
+    #[cfg(target_arch = "wasm32")]
+    let runs = vec![Some(si_scan_run(&tris, &tri_v, &bvh, 0..nt, budget))];
+
+    match si_resolve_runs(runs, budget) {
+        SiScan::Clear => (OverlapCheck::Clear, None),
+        SiScan::OverBudget => (OverlapCheck::Unverified, None),
+        SiScan::Hit(i, j) => {
+            let (vi, vj) = (tri_v[i], tri_v[j]);
+            let witness = (mesh.verts[vi[0]]
+                + mesh.verts[vi[1]]
+                + mesh.verts[vi[2]]
+                + mesh.verts[vj[0]]
+                + mesh.verts[vj[1]]
+                + mesh.verts[vj[2]])
+                * (1.0 / 6.0);
+            (OverlapCheck::Overlap, Some(witness))
         }
     }
-    (OverlapCheck::Clear, None)
+}
+
+/// One contiguous run of triangles of the self-intersection scan.
+struct SiRun {
+    /// Candidate visits of the run, up to and including the triangle that ended it.
+    work: u64,
+    /// The first overlapping pair of the run, in the order the sequential scan finds pairs.
+    hit: Option<(usize, usize)>,
+}
+
+enum SiScan {
+    Clear,
+    OverBudget,
+    Hit(usize, usize),
+}
+
+/// Scan the triangles of `range` in index order from zero work. Ends early on the first
+/// overlapping pair, or once the run alone has spent `budget` (the whole scan then has too).
+fn si_scan_run(
+    tris: &[Tri],
+    tri_v: &[[usize; 3]],
+    bvh: &TriBvh,
+    range: std::ops::Range<usize>,
+    budget: u64,
+) -> SiRun {
+    let mut work: u64 = 0;
+    for i in range {
+        let vi = tri_v[i];
+        let ti = &tris[i];
+        work = work.saturating_add(1);
+        if work > budget {
+            return SiRun { work, hit: None };
+        }
+        let mut hit: Option<(usize, usize)> = None;
+        let mut over_budget = false;
+        bvh.bvh
+            .try_for_each_aabb_overlap_gt(&ti.aabb, SI_AABB_EPS, i as u32, |leaf| {
+                work = work.saturating_add(leaf.len() as u64);
+                if work > budget {
+                    over_budget = true;
+                    return false;
+                }
+                for &j_u32 in leaf {
+                    let j = j_u32 as usize;
+                    if j <= i {
+                        continue;
+                    }
+                    if si_pair_overlaps(vi, ti, tri_v[j], &tris[j]) {
+                        hit = Some((i, j));
+                        return false;
+                    }
+                }
+                true
+            });
+        if over_budget {
+            return SiRun { work, hit: None };
+        }
+        if hit.is_some() {
+            return SiRun { work, hit };
+        }
+    }
+    SiRun { work, hit: None }
+}
+
+/// Read runs back in triangle order. A run's `work` counts through the triangle that ended it,
+/// and the budget test precedes that triangle's pair tests, so comparing the running total
+/// reproduces the sequential verdict exactly. Runs after the deciding one may be missing.
+fn si_resolve_runs(runs: Vec<Option<SiRun>>, budget: u64) -> SiScan {
+    let mut total: u64 = 0;
+    for run in runs {
+        let Some(run) = run else {
+            unreachable!("a run before the deciding one was skipped");
+        };
+        total = total.saturating_add(run.work);
+        if total > budget {
+            return SiScan::OverBudget;
+        }
+        if let Some((i, j)) = run.hit {
+            return SiScan::Hit(i, j);
+        }
+    }
+    SiScan::Clear
+}
+
+/// Triangles per run of the parallel scan: small enough to balance threads on uneven meshes
+/// and to stop soon after an overlap, large enough that claiming a run costs nothing.
+#[cfg(not(target_arch = "wasm32"))]
+const SI_RUN_TRIS: usize = 2048;
+
+/// Default worker limit for parallel boolean/SI passes: caps default parallelism at 8 threads
+/// (avoiding heterogeneous E-core stragglers) while honoring `SCULTA_THREADS` up to 64.
+#[cfg(not(target_arch = "wasm32"))]
+fn worker_thread_limit() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let avail = std::thread::available_parallelism().map_or(1, usize::from);
+        match std::env::var("SCULTA_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+            Some(n) if n >= 1 => n.min(64),
+            _ => avail.min(8),
+        }
+    })
+}
+
+/// Worker threads for a scan of `nt` triangles: one below 8k triangles (thread start-up would
+/// cost more than it saves), otherwise up to [`worker_thread_limit`]. `SCULTA_THREADS=n`
+/// caps it (`1` forces the sequential scan); the result does not depend on the count.
+#[cfg(not(target_arch = "wasm32"))]
+fn si_scan_threads(nt: usize) -> usize {
+    (nt / 4096).clamp(1, worker_thread_limit())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn si_scan_runs_parallel(
+    tris: &[Tri],
+    tri_v: &[[usize; 3]],
+    bvh: &TriBvh,
+    budget: u64,
+    threads: usize,
+) -> Vec<Option<SiRun>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let nt = tris.len();
+    let n_runs = nt.div_ceil(SI_RUN_TRIS);
+    let next = AtomicUsize::new(0);
+    // Lowest run that ended the scan (overlap or budget); later runs cannot change the verdict.
+    let decided = AtomicUsize::new(usize::MAX);
+    let worker = || {
+        let mut done: Vec<(usize, SiRun)> = Vec::new();
+        loop {
+            // Runs are claimed in increasing order, so every run before a claimed one is taken.
+            let r = next.fetch_add(1, Ordering::Relaxed);
+            if r >= n_runs || r > decided.load(Ordering::Relaxed) {
+                break;
+            }
+            let lo = r * SI_RUN_TRIS;
+            let run = si_scan_run(tris, tri_v, bvh, lo..(lo + SI_RUN_TRIS).min(nt), budget);
+            if run.hit.is_some() || run.work > budget {
+                decided.fetch_min(r, Ordering::Relaxed);
+            }
+            done.push((r, run));
+        }
+        done
+    };
+    let mut runs: Vec<Option<SiRun>> = (0..n_runs).map(|_| None).collect();
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (1..threads.min(n_runs)).map(|_| s.spawn(worker)).collect();
+        let mut finished = worker();
+        for h in handles {
+            // A panic on a worker must not turn into a silently shorter scan.
+            finished.extend(h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)));
+        }
+        for (r, run) in finished {
+            runs[r] = Some(run);
+        }
+    });
+    runs
 }
 
 #[cfg(test)]

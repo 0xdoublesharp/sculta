@@ -4,6 +4,7 @@
 //! Populates `Face::uvs` directly for non-overlapping `[0, 1]^2`
 //! game-engine / baking-ready `TEXCOORD_0` export in glTF 2.0.
 
+use crate::fast_hash::{map_with_capacity, set_with_capacity, FastMap, FastSet};
 use crate::math::Vec3;
 use crate::mesh::{edge_key, EdgeAdjacency, PolyMesh};
 use crate::uv_policy::{
@@ -11,7 +12,7 @@ use crate::uv_policy::{
     UV_SPLIT_FEATURE_DIM,
 };
 use serde::Serialize;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct UvStats {
@@ -89,8 +90,16 @@ struct Chart {
 
 /// Split a face list into face-edge-connected components so no UV chart ever has disconnected islands.
 fn split_connected_components(faces: &[usize], face_nbrs: &[Vec<usize>]) -> Vec<Vec<usize>> {
-    let set: HashSet<usize> = faces.iter().copied().collect();
-    let mut seen: HashSet<usize> = HashSet::with_capacity(faces.len());
+    if faces.len() <= 1 {
+        return if faces.is_empty() {
+            Vec::new()
+        } else {
+            vec![faces.to_vec()]
+        };
+    }
+    let mut set: FastSet<usize> = set_with_capacity(faces.len());
+    set.extend(faces.iter().copied());
+    let mut seen: FastSet<usize> = set_with_capacity(faces.len());
     let mut comps = Vec::new();
     let mut q = VecDeque::new();
     for &start in faces {
@@ -293,7 +302,7 @@ fn segment_charts(
 }
 
 fn has_chart_boundary(mesh: &PolyMesh, faces: &[usize]) -> bool {
-    let mut ec: HashMap<(usize, usize), usize> = HashMap::with_capacity(faces.len() * 3);
+    let mut ec: FastMap<(usize, usize), usize> = map_with_capacity(faces.len() * 3);
     for &fi in faces {
         let vs = &mesh.faces[fi].verts;
         let k = vs.len();
@@ -359,7 +368,7 @@ fn count_bad_uv_tris(
 /// Project a single chart via planar orthonormal basis (exact 0-distortion for flat charts)
 /// OR Least Squares Conformal Maps (LSCM) via pure-Rust sparse Conjugate Gradient for curved charts!
 fn solve_chart_lscm(mesh: &PolyMesh, faces: &[usize]) -> Chart {
-    let mut g2l: HashMap<usize, usize> = HashMap::new();
+    let mut g2l: FastMap<usize, usize> = map_with_capacity(faces.len());
     let mut local_to_global: Vec<usize> = Vec::new();
     let mut face_local_verts: Vec<Vec<usize>> = Vec::with_capacity(faces.len());
     let mut area_3d = 0.0f64;
@@ -419,13 +428,13 @@ fn solve_chart_lscm(mesh: &PolyMesh, faces: &[usize]) -> Chart {
         }
 
         // Find boundary vertices of this chart and pin the 2 farthest apart (classic LSCM pinning!)
-        let mut ec: HashMap<(usize, usize), usize> = HashMap::new();
+        let mut ec: FastMap<(usize, usize), usize> = map_with_capacity(tris.len() * 2);
         for t in &tris {
             for &(a, b) in &[(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
                 *ec.entry(edge_key(a, b)).or_insert(0) += 1;
             }
         }
-        let mut bverts: HashSet<usize> = HashSet::new();
+        let mut bverts: FastSet<usize> = FastSet::default();
         for (&(a, b), &c) in &ec {
             if c == 1 {
                 bverts.insert(a);
@@ -463,8 +472,8 @@ fn solve_chart_lscm(mesh: &PolyMesh, faces: &[usize]) -> Chart {
                 free_verts.push(vi);
             }
         }
-        let nf_dof = free_verts.len() * 2;
-        if nf_dof > 0 && best_d2 > 1e-18 {
+        let n_free = free_verts.len();
+        if n_free > 0 && best_d2 > 1e-18 {
             // Pin at well-conditioned canonical coordinates (0, 0) and (d3, 0)
             let d3 = best_d2.sqrt();
             let p0_uv = [0.0f64, 0.0f64];
@@ -493,8 +502,17 @@ fn solve_chart_lscm(mesh: &PolyMesh, faces: &[usize]) -> Chart {
             init_uv[pin0] = p0_uv;
             init_uv[pin1] = p1_uv;
 
-            let mut triplets: Vec<(u32, u32, f64)> = Vec::with_capacity(tris.len() * 32 + nf_dof);
-            let mut atb = vec![0.0f64; nf_dof];
+            // Exploit the 2×2 complex-Hermitian block structure of LSCM's normal equations:
+            //   Row 0: u_k -> gx[k], v_k -> -gy[k]
+            //   Row 1: u_k -> gy[k], v_k ->  gx[k]
+            // Diagonal blocks (fi, fi) are strictly scalar `diag[fi] * I_2`;
+            // Off-diagonal blocks (fi, fj) have the form `[[a, b], [-b, a]]` with
+            //   `a = gx[k]*gx[l] + gy[k]*gy[l]`, `b = gy[k]*gx[l] - gx[k]*gy[l]`,
+            // and its symmetric partner (fj, fi) is `[[a, -b], [b, a]]`.
+            let mut diag = vec![0.0f64; n_free];
+            let mut atb = vec![[0.0f64; 2]; n_free];
+            let mut row_counts = vec![0usize; n_free];
+            let mut triplets: Vec<(u32, u32, f64, f64)> = Vec::with_capacity(tris.len() * 6);
 
             for &[i0, i1, i2] in &tris {
                 let p0 = mesh.verts[local_to_global[i0]];
@@ -522,105 +540,149 @@ fn solve_chart_lscm(mesh: &PolyMesh, faces: &[usize]) -> Chart {
                 let gy = [(x2 - l1) * inv_a2_s, -x2 * inv_a2_s, l1 * inv_a2_s];
 
                 let vs = [i0, i1, i2];
-                for row_kind in 0..2 {
-                    let mut terms: [(usize, f64); 6] = [(0, 0.0); 6];
-                    let mut n_terms = 0usize;
-                    let mut rhs = 0.0f64;
-                    for k in 0..3 {
-                        let (cu, cv) = if row_kind == 0 {
-                            (gx[k], -gy[k])
-                        } else {
-                            (gy[k], gx[k])
-                        };
-                        let vi = vs[k];
-                        if free_map[vi] == usize::MAX {
-                            rhs -= cu * pin_vals[vi][0] + cv * pin_vals[vi][1];
-                        } else {
-                            let fi = free_map[vi];
-                            if cu.abs() > 1e-14 { terms[n_terms] = (2 * fi, cu); n_terms += 1; }
-                            if cv.abs() > 1e-14 { terms[n_terms] = (2 * fi + 1, cv); n_terms += 1; }
-                        }
+                let mut rhs0 = 0.0f64;
+                let mut rhs1 = 0.0f64;
+                let mut free_k: [(usize, f64, f64); 3] = [(0, 0.0, 0.0); 3];
+                let mut n_fk = 0usize;
+                for k in 0..3 {
+                    let vi = vs[k];
+                    let fi = free_map[vi];
+                    if fi == usize::MAX {
+                        let [pu, pv] = pin_vals[vi];
+                        rhs0 -= gx[k] * pu - gy[k] * pv;
+                        rhs1 -= gy[k] * pu + gx[k] * pv;
+                    } else {
+                        free_k[n_fk] = (fi, gx[k], gy[k]);
+                        n_fk += 1;
                     }
-                    for &(ra, va) in &terms[..n_terms] {
-                        atb[ra] += va * rhs;
-                        for &(cb, vb) in &terms[..n_terms] {
-                            triplets.push((ra as u32, cb as u32, va * vb));
-                        }
+                }
+                let has_rhs = rhs0 != 0.0 || rhs1 != 0.0;
+                for p_idx in 0..n_fk {
+                    let (fi, xi, yi) = free_k[p_idx];
+                    diag[fi] += xi * xi + yi * yi;
+                    if has_rhs {
+                        atb[fi][0] += xi * rhs0 + yi * rhs1;
+                        atb[fi][1] += -yi * rhs0 + xi * rhs1;
+                    }
+                    for &(fj, xj, yj) in &free_k[(p_idx + 1)..n_fk] {
+                        let a = xi * xj + yi * yj;
+                        let b = yi * xj - xi * yj;
+                        triplets.push((fi as u32, fj as u32, a, b));
+                        triplets.push((fj as u32, fi as u32, a, -b));
+                        row_counts[fi] += 1;
+                        row_counts[fj] += 1;
                     }
                 }
             }
 
-            for r in 0..nf_dof {
-                triplets.push((r as u32, r as u32, 1e-9));
+            let mut inv_diag = Vec::with_capacity(n_free);
+            for d in &mut diag {
+                *d += 1e-9;
+                inv_diag.push(1.0 / *d);
             }
-            // Stable sort preserves exact triangle accumulation order for every `(row, col)` entry.
-            triplets.sort_by_key(|&(r, c, _)| ((r as u64) << 32) | (c as u64));
 
-            let mut inv_diag = vec![1.0f64; nf_dof];
-            let mut row_ptr = vec![0usize; nf_dof + 1];
-            let mut col_idx = Vec::with_capacity(nf_dof * 8);
-            let mut row_val = Vec::with_capacity(nf_dof * 8);
-            let mut ti = 0usize;
-            while ti < triplets.len() {
-                let (r, c, mut sum) = triplets[ti];
-                ti += 1;
-                while ti < triplets.len() && triplets[ti].0 == r && triplets[ti].1 == c {
-                    sum += triplets[ti].2;
+            // 2-pass stable counting sort by row `fi` -> O(n_free + triplets.len()), then
+            // sort/merge each tiny row slice into 2×2 block CSR.
+            let mut offsets = vec![0usize; n_free + 1];
+            for i in 0..n_free {
+                offsets[i + 1] = offsets[i] + row_counts[i];
+            }
+            let total_t = offsets[n_free];
+            let mut sorted: Vec<(u32, f64, f64)> = vec![(0, 0.0, 0.0); total_t];
+            let mut cursor = offsets[..n_free].to_vec();
+            for &(fi, fj, a, b) in &triplets {
+                let r = fi as usize;
+                let pos = cursor[r];
+                cursor[r] = pos + 1;
+                sorted[pos] = (fj, a, b);
+            }
+            drop(triplets);
+
+            let mut row_ptr = vec![0usize; n_free + 1];
+            let mut col_idx: Vec<u32> = Vec::with_capacity((total_t / 2).max(n_free * 6));
+            let mut vals: Vec<[f64; 2]> = Vec::with_capacity((total_t / 2).max(n_free * 6));
+            for i in 0..n_free {
+                let slice = &mut sorted[offsets[i]..offsets[i + 1]];
+                // Stable sort preserves exact triangle accumulation order for every `(fi, fj)`.
+                slice.sort_by_key(|&(c, _, _)| c);
+                let mut ti = 0usize;
+                while ti < slice.len() {
+                    let (c, mut sa, mut sb) = slice[ti];
                     ti += 1;
-                }
-                if r == c {
-                    inv_diag[r as usize] = 1.0 / sum;
-                }
-                col_idx.push(c as usize);
-                row_val.push(sum);
-                row_ptr[r as usize + 1] += 1;
-            }
-            for r in 0..nf_dof {
-                row_ptr[r + 1] += row_ptr[r];
-            }
-            let mut x = vec![0.0f64; nf_dof];
-            for (fi, &vi) in free_verts.iter().enumerate() {
-                x[2 * fi] = init_uv[vi][0];
-                x[2 * fi + 1] = init_uv[vi][1];
-            }
-            let mut ap = vec![0.0f64; nf_dof];
-            let matvec_into = |v: &[f64], y: &mut [f64]| {
-                for r in 0..nf_dof {
-                    let mut s = 0.0;
-                    for idx in row_ptr[r]..row_ptr[r + 1] {
-                        s += row_val[idx] * v[col_idx[idx]];
+                    while ti < slice.len() && slice[ti].0 == c {
+                        sa += slice[ti].1;
+                        sb += slice[ti].2;
+                        ti += 1;
                     }
-                    y[r] = s;
+                    col_idx.push(c);
+                    vals.push([sa, sb]);
                 }
+                row_ptr[i + 1] = col_idx.len();
+            }
+
+            let mut x: Vec<[f64; 2]> = free_verts.iter().map(|&vi| init_uv[vi]).collect();
+            let mut ap: Vec<[f64; 2]> = vec![[0.0; 2]; n_free];
+            let matvec_dot = |v: &[[f64; 2]], y: &mut [[f64; 2]]| -> f64 {
+                let mut dot = 0.0f64;
+                for i in 0..n_free {
+                    let [vi_u, vi_v] = v[i];
+                    let d = diag[i];
+                    let mut su = d * vi_u;
+                    let mut sv = d * vi_v;
+                    for idx in row_ptr[i]..row_ptr[i + 1] {
+                        let [a, b] = vals[idx];
+                        let [xu, xv] = v[col_idx[idx] as usize];
+                        su += a * xu + b * xv;
+                        sv += a * xv - b * xu;
+                    }
+                    y[i] = [su, sv];
+                    dot += vi_u * su + vi_v * sv;
+                }
+                dot
             };
 
-            let mut ax0 = vec![0.0f64; nf_dof];
-            matvec_into(&x, &mut ax0);
-            let mut r: Vec<f64> = (0..nf_dof).map(|i| atb[i] - ax0[i]).collect();
-            let mut z: Vec<f64> = (0..nf_dof).map(|i| r[i] * inv_diag[i]).collect();
+            let _ = matvec_dot(&x, &mut ap);
+            let mut r: Vec<[f64; 2]> = vec![[0.0; 2]; n_free];
+            let mut z: Vec<[f64; 2]> = vec![[0.0; 2]; n_free];
+            let mut rz = 0.0f64;
+            for i in 0..n_free {
+                let ru = atb[i][0] - ap[i][0];
+                let rv = atb[i][1] - ap[i][1];
+                let id = inv_diag[i];
+                let zu = ru * id;
+                let zv = rv * id;
+                r[i] = [ru, rv];
+                z[i] = [zu, zv];
+                rz += ru * zu + rv * zv;
+            }
             let mut p = z.clone();
-            let mut rz: f64 = r.iter().zip(z.iter()).map(|(a, b)| a * b).sum();
             let rz_tol = (rz.abs() * 1e-14).max(1e-18);
-            let max_iters = (nf_dof * 3).clamp(80, 480);
+            let max_iters = (n_free * 6).clamp(80, 480);
 
             for _ in 0..max_iters {
                 if rz.abs() <= rz_tol { break; }
-                matvec_into(&p, &mut ap);
-                let pap: f64 = p.iter().zip(ap.iter()).map(|(a, b)| a * b).sum();
+                let pap = matvec_dot(&p, &mut ap);
                 if pap.abs() < 1e-22 { break; }
                 let alpha = rz / pap;
-                for i in 0..nf_dof {
-                    x[i] += alpha * p[i];
-                    r[i] -= alpha * ap[i];
-                }
-                let mut rz_new = 0.0;
-                for i in 0..nf_dof {
-                    z[i] = r[i] * inv_diag[i];
-                    rz_new += r[i] * z[i];
+                let mut rz_new = 0.0f64;
+                for i in 0..n_free {
+                    let [pu, pv] = p[i];
+                    let [apu, apv] = ap[i];
+                    x[i][0] += alpha * pu;
+                    x[i][1] += alpha * pv;
+                    let ru = r[i][0] - alpha * apu;
+                    let rv = r[i][1] - alpha * apv;
+                    r[i] = [ru, rv];
+                    let id = inv_diag[i];
+                    let zu = ru * id;
+                    let zv = rv * id;
+                    z[i] = [zu, zv];
+                    rz_new += ru * zu + rv * zv;
                 }
                 let beta = rz_new / rz.max(1e-24);
-                for i in 0..nf_dof {
-                    p[i] = z[i] + beta * p[i];
+                for (pi, &[zu, zv]) in p.iter_mut().zip(z.iter()) {
+                    pi[0] = zu + beta * pi[0];
+                    pi[1] = zv + beta * pi[1];
                 }
                 rz = rz_new;
             }
@@ -628,7 +690,7 @@ fn solve_chart_lscm(mesh: &PolyMesh, faces: &[usize]) -> Chart {
             let mut solved_uvs = init_uv;
             let mut all_ok = true;
             for (fi, &vi) in free_verts.iter().enumerate() {
-                let (u, v) = (x[2 * fi], x[2 * fi + 1]);
+                let [u, v] = x[fi];
                 if !u.is_finite() || !v.is_finite() {
                     all_ok = false;
                     break;
@@ -779,6 +841,85 @@ fn solve_chart_lscm(mesh: &PolyMesh, faces: &[usize]) -> Chart {
         h,
         bad_tris: best_bad,
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn uv_worker_threads() -> usize {
+    if let Ok(val) = std::env::var("SCULTA_THREADS") {
+        if let Ok(n) = val.trim().parse::<usize>() {
+            return n.clamp(1, 64);
+        }
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 8)
+}
+
+#[inline]
+fn should_parallelize_charts(n_charts: usize, total_faces: usize) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        n_charts >= 2 && total_faces >= 2000 && uv_worker_threads() >= 2
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (n_charts, total_faces);
+        false
+    }
+}
+
+/// Solve a batch of independent charts, parallelizing across CPU threads on native targets when
+/// total work is large enough, while preserving exact deterministic output order by index.
+fn solve_charts_batch(mesh: &PolyMesh, face_lists: &[Vec<usize>]) -> Vec<Chart> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let total_faces: usize = face_lists.iter().map(Vec::len).sum();
+        if should_parallelize_charts(face_lists.len(), total_faces) {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            let n = face_lists.len();
+            let n_threads = uv_worker_threads().min(n);
+            if n_threads >= 2 {
+                // Longest-processing-time-first ordering minimizes tail latency on skewed chart sizes.
+                let mut order: Vec<usize> = (0..n).collect();
+                order.sort_by(|&a, &b| {
+                    face_lists[b]
+                        .len()
+                        .cmp(&face_lists[a].len())
+                        .then_with(|| a.cmp(&b))
+                });
+                let next_job = AtomicUsize::new(0);
+                let mut thread_results: Vec<Vec<(usize, Chart)>> =
+                    (0..n_threads).map(|_| Vec::new()).collect();
+                let order_ref = &order;
+                let next_ref = &next_job;
+                std::thread::scope(|s| {
+                    for out_buf in &mut thread_results {
+                        s.spawn(move || loop {
+                            let k = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if k >= n {
+                                break;
+                            }
+                            let orig_idx = order_ref[k];
+                            out_buf.push((orig_idx, solve_chart_lscm(mesh, &face_lists[orig_idx])));
+                        });
+                    }
+                });
+                let mut ordered: Vec<Option<Chart>> = (0..n).map(|_| None).collect();
+                for buf in thread_results {
+                    for (orig_idx, ch) in buf {
+                        ordered[orig_idx] = Some(ch);
+                    }
+                }
+                return ordered.into_iter().flatten().collect();
+            }
+        }
+    }
+    face_lists
+        .iter()
+        .map(|fl| solve_chart_lscm(mesh, fl))
+        .collect()
 }
 
 /// Compute `(mean_conformal_stretch, texel_cv)` for a chart's 2D parameterization.
@@ -1475,8 +1616,12 @@ fn unwrap_lscm_inner(
     let total_mesh_area = prep.total_area;
 
     // Pass 1: Zero-inversion repair + recursive concave/hollow chart bisection.
-    let mut charts: Vec<Chart> = Vec::with_capacity(chart_face_lists.len() + 16);
-    let mut pending: VecDeque<(Vec<usize>, usize)> = chart_face_lists.into_iter().map(|fl| (fl, 0)).collect();
+    // Solve initial charts as a batch (parallelized on native when worthwhile) and keep
+    // solved `Chart` values in `pending` so accepted split children are never solved twice.
+    let initial_charts = solve_charts_batch(mesh, &chart_face_lists);
+    let mut charts: Vec<Chart> = Vec::with_capacity(initial_charts.len() + 16);
+    let mut pending: VecDeque<(Chart, usize)> =
+        initial_charts.into_iter().map(|ch| (ch, 0)).collect();
     let split_fill_thresh: f64 = policy.split_fill_thresh;
     let split_min_faces: usize = policy.split_min_faces;
     let split_gain_ratio: f64 = policy.split_gain_ratio;
@@ -1484,11 +1629,9 @@ fn unwrap_lscm_inner(
     let waste_frac: f64 = policy.waste_frac;
     let min_child_faces: usize = if split_min_faces <= 4 { 1 } else { 2 };
     let inv_max_depth: usize = 10;
-    while let Some((fl, depth)) = pending.pop_front() {
-        let ch = solve_chart_lscm(mesh, &fl);
-
+    while let Some((ch, depth)) = pending.pop_front() {
         // Priority 1: eliminate any inverted or collapsed UV triangles by splitting offending charts
-        if ch.bad_tris > 0 && fl.len() >= 2 && depth < inv_max_depth {
+        if ch.bad_tris > 0 && ch.faces.len() >= 2 && depth < inv_max_depth {
             let mut bad_faces = Vec::new();
             let mut good_faces = Vec::new();
             for (lfi, &fi) in ch.faces.iter().enumerate() {
@@ -1530,7 +1673,7 @@ fn unwrap_lscm_inner(
                 let mut b_faces = Vec::new();
                 let mut bb_min = Vec3::splat(f64::INFINITY);
                 let mut bb_max = Vec3::splat(f64::NEG_INFINITY);
-                for &fi in &fl {
+                for &fi in &ch.faces {
                     let c = mesh.face_centroid(fi);
                     bb_min = bb_min.min(c);
                     bb_max = bb_max.max(c);
@@ -1544,7 +1687,7 @@ fn unwrap_lscm_inner(
                     2
                 };
                 let mid = 0.5 * (bb_min.to_array()[axis] + bb_max.to_array()[axis]);
-                for &fi in &fl {
+                for &fi in &ch.faces {
                     if mesh.face_centroid(fi).to_array()[axis] <= mid {
                         a_faces.push(fi);
                     } else {
@@ -1552,16 +1695,18 @@ fn unwrap_lscm_inner(
                     }
                 }
                 if a_faces.is_empty() || b_faces.is_empty() {
-                    let half = fl.len() / 2;
-                    a_faces = fl[..half].to_vec();
-                    b_faces = fl[half..].to_vec();
+                    let half = ch.faces.len() / 2;
+                    a_faces = ch.faces[..half].to_vec();
+                    b_faces = ch.faces[half..].to_vec();
                 }
                 [a_faces, b_faces]
             };
+            let mut comps = Vec::new();
             for half in halves {
-                for comp in split_connected_components(&half, face_nbrs) {
-                    pending.push_back((comp, depth + 1));
-                }
+                comps.extend(split_connected_components(&half, face_nbrs));
+            }
+            for sub in solve_charts_batch(mesh, &comps) {
+                pending.push_back((sub, depth + 1));
             }
             continue;
         }
@@ -1573,59 +1718,131 @@ fn unwrap_lscm_inner(
         let area3: f64 = ch.faces.iter().map(|&fi| prep.face_a[fi]).sum();
         let fill = area3 / ch_bb;
         let waste_significant = (ch_bb - area3) > waste_frac * total_mesh_area.max(1e-6);
-        if depth < split_max_depth && fl.len() >= split_min_faces && fill < split_fill_thresh && waste_significant {
-            let mut best_children: Option<(f64, Vec<Vec<usize>>)> = None;
+        if depth < split_max_depth
+            && ch.faces.len() >= split_min_faces
+            && fill < split_fill_thresh
+            && waste_significant
+        {
+            let mut best_children: Option<(f64, Vec<Chart>)> = None;
             let split_pad_weight: f64 = 0.0050;
-            let mut cands = generate_cut_candidates(&ch, &prep.face_a, ch_bb, area3, fill, depth, min_child_faces);
+            let mut cands = generate_cut_candidates(
+                &ch,
+                &prep.face_a,
+                ch_bb,
+                area3,
+                fill,
+                depth,
+                min_child_faces,
+            );
             cands.sort_by_key(|a| std::cmp::Reverse(a.score));
 
-            let eval_limit = if oracle_out.is_some() { cands.len() } else { cands.len().min(3) };
+            let eval_limit = if oracle_out.is_some() {
+                cands.len()
+            } else {
+                cands.len().min(3)
+            };
             let mut oracle_cands = if oracle_out.is_some() {
                 Vec::with_capacity(eval_limit)
             } else {
                 Vec::new()
             };
 
-            for cand in cands.iter().take(eval_limit) {
+            let mut cut_specs: Vec<(usize, Vec<Vec<usize>>)> = Vec::with_capacity(eval_limit);
+            let mut total_cand_faces = 0usize;
+            let mut total_cand_comps = 0usize;
+            for (ci, cand) in cands.iter().take(eval_limit).enumerate() {
                 let (a_faces, b_faces) = partition_chart_by_cut(&ch, cand.axis, cand.cut_val);
                 if a_faces.len() < min_child_faces || b_faces.len() < min_child_faces {
                     continue;
                 }
-                let mut comps = Vec::new();
-                let mut sum_bb = 0.0;
-                let mut any_bad = false;
+                let mut comps = Vec::with_capacity(4);
                 for half in [a_faces, b_faces] {
                     for comp in split_connected_components(&half, face_nbrs) {
+                        total_cand_faces += comp.len();
+                        comps.push(comp);
+                    }
+                }
+                total_cand_comps += comps.len();
+                cut_specs.push((ci, comps));
+            }
+
+            let pad_w = split_pad_weight * ch.w.max(ch.h);
+            if should_parallelize_charts(total_cand_comps, total_cand_faces) {
+                let mut flat_comps: Vec<Vec<usize>> = Vec::with_capacity(total_cand_comps);
+                let mut cut_ranges: Vec<(usize, usize)> = Vec::with_capacity(cut_specs.len());
+                for (ci, comps) in cut_specs {
+                    let count = comps.len();
+                    flat_comps.extend(comps);
+                    cut_ranges.push((ci, count));
+                }
+                let mut solved_iter = solve_charts_batch(mesh, &flat_comps).into_iter();
+                for (ci, count) in cut_ranges {
+                    let mut subs = Vec::with_capacity(count);
+                    let mut sum_bb = 0.0;
+                    let mut any_bad = false;
+                    for _ in 0..count {
+                        if let Some(sub) = solved_iter.next() {
+                            if !any_bad {
+                                if sub.bad_tris > 0 {
+                                    any_bad = true;
+                                } else {
+                                    sum_bb += (sub.w + pad_w) * (sub.h + pad_w);
+                                    subs.push(sub);
+                                }
+                            }
+                        }
+                    }
+                    if oracle_out.is_some() {
+                        let exact_gain = if any_bad {
+                            -1.0
+                        } else {
+                            ((ch_bb - sum_bb) / ch_bb).clamp(-1.0, 1.0)
+                        };
+                        oracle_cands.push(SplitOracleCandidate {
+                            feats: cands[ci].feats,
+                            exact_gain,
+                        });
+                    }
+                    let better = match &best_children {
+                        None => true,
+                        Some((b, _)) => sum_bb < *b,
+                    };
+                    if !any_bad && sum_bb < ch_bb * split_gain_ratio && better {
+                        best_children = Some((sum_bb, subs));
+                    }
+                }
+            } else {
+                for (ci, comps) in cut_specs {
+                    let mut subs = Vec::with_capacity(comps.len());
+                    let mut sum_bb = 0.0;
+                    let mut any_bad = false;
+                    for comp in comps {
                         let sub = solve_chart_lscm(mesh, &comp);
                         if sub.bad_tris > 0 {
                             any_bad = true;
                             break;
                         }
-                        let p = split_pad_weight * ch.w.max(ch.h);
-                        sum_bb += (sub.w + p) * (sub.h + p);
-                        comps.push(comp);
+                        sum_bb += (sub.w + pad_w) * (sub.h + pad_w);
+                        subs.push(sub);
                     }
-                    if any_bad {
-                        break;
+                    if oracle_out.is_some() {
+                        let exact_gain = if any_bad {
+                            -1.0
+                        } else {
+                            ((ch_bb - sum_bb) / ch_bb).clamp(-1.0, 1.0)
+                        };
+                        oracle_cands.push(SplitOracleCandidate {
+                            feats: cands[ci].feats,
+                            exact_gain,
+                        });
                     }
-                }
-                if oracle_out.is_some() {
-                    let exact_gain = if any_bad {
-                        -1.0
-                    } else {
-                        ((ch_bb - sum_bb) / ch_bb).clamp(-1.0, 1.0)
+                    let better = match &best_children {
+                        None => true,
+                        Some((b, _)) => sum_bb < *b,
                     };
-                    oracle_cands.push(SplitOracleCandidate {
-                        feats: cand.feats,
-                        exact_gain,
-                    });
-                }
-                let better = match &best_children {
-                    None => true,
-                    Some((b, _)) => sum_bb < *b,
-                };
-                if !any_bad && sum_bb < ch_bb * split_gain_ratio && better {
-                    best_children = Some((sum_bb, comps));
+                    if !any_bad && sum_bb < ch_bb * split_gain_ratio && better {
+                        best_children = Some((sum_bb, subs));
+                    }
                 }
             }
             if let Some(out) = oracle_out.as_deref_mut() {
@@ -1635,9 +1852,9 @@ fn unwrap_lscm_inner(
                     });
                 }
             }
-            if let Some((_, comps)) = best_children {
-                for comp in comps {
-                    pending.push_back((comp, depth + 1));
+            if let Some((_, subs)) = best_children {
+                for sub in subs {
+                    pending.push_back((sub, depth + 1));
                 }
                 continue;
             }
@@ -1656,6 +1873,9 @@ fn unwrap_lscm_inner(
             let split_u = ch.w >= ch.h;
             let span = if split_u { ch.w } else { ch.h };
             let mut best_split: Option<(f64, Vec<Chart>)> = None;
+            let mut strip_specs: Vec<Vec<Vec<usize>>> = Vec::with_capacity(5);
+            let mut total_strip_faces = 0usize;
+            let mut total_strip_comps = 0usize;
             for &frac in &[0.50f64, 0.40, 0.60, 0.30, 0.70] {
                 let cut = span * frac;
                 let mut a_faces = Vec::new();
@@ -1676,11 +1896,54 @@ fn unwrap_lscm_inner(
                 if a_faces.is_empty() || b_faces.is_empty() {
                     continue;
                 }
-                let mut subs = Vec::new();
-                let mut worst_side = 0.0f64;
-                let mut ok = true;
+                let mut comps = Vec::with_capacity(4);
                 for half in [a_faces, b_faces] {
                     for comp in split_connected_components(&half, face_nbrs) {
+                        total_strip_faces += comp.len();
+                        comps.push(comp);
+                    }
+                }
+                total_strip_comps += comps.len();
+                strip_specs.push(comps);
+            }
+            if should_parallelize_charts(total_strip_comps, total_strip_faces) {
+                let mut flat_comps: Vec<Vec<usize>> = Vec::with_capacity(total_strip_comps);
+                let mut counts: Vec<usize> = Vec::with_capacity(strip_specs.len());
+                for comps in strip_specs {
+                    counts.push(comps.len());
+                    flat_comps.extend(comps);
+                }
+                let mut solved_iter = solve_charts_batch(mesh, &flat_comps).into_iter();
+                for count in counts {
+                    let mut subs = Vec::with_capacity(count);
+                    let mut worst_side = 0.0f64;
+                    let mut ok = true;
+                    for _ in 0..count {
+                        if let Some(sub) = solved_iter.next() {
+                            if ok {
+                                if sub.bad_tris > ch.bad_tris {
+                                    ok = false;
+                                } else {
+                                    worst_side = worst_side.max(sub.w.max(sub.h));
+                                    subs.push(sub);
+                                }
+                            }
+                        }
+                    }
+                    let better = match &best_split {
+                        None => true,
+                        Some((b, _)) => worst_side < *b,
+                    };
+                    if ok && worst_side < max_side * policy.strip_gain_ratio && better {
+                        best_split = Some((worst_side, subs));
+                    }
+                }
+            } else {
+                for comps in strip_specs {
+                    let mut subs = Vec::with_capacity(comps.len());
+                    let mut worst_side = 0.0f64;
+                    let mut ok = true;
+                    for comp in comps {
                         let sub = solve_chart_lscm(mesh, &comp);
                         if sub.bad_tris > ch.bad_tris {
                             ok = false;
@@ -1689,16 +1952,13 @@ fn unwrap_lscm_inner(
                         worst_side = worst_side.max(sub.w.max(sub.h));
                         subs.push(sub);
                     }
-                    if !ok {
-                        break;
+                    let better = match &best_split {
+                        None => true,
+                        Some((b, _)) => worst_side < *b,
+                    };
+                    if ok && worst_side < max_side * policy.strip_gain_ratio && better {
+                        best_split = Some((worst_side, subs));
                     }
-                }
-                let better = match &best_split {
-                    None => true,
-                    Some((b, _)) => worst_side < *b,
-                };
-                if ok && worst_side < max_side * policy.strip_gain_ratio && better {
-                    best_split = Some((worst_side, subs));
                 }
             }
             if let Some((_, subs)) = best_split {

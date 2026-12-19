@@ -19,6 +19,8 @@ pub mod curves;
 pub mod deform;
 pub mod export;
 pub mod export_opts;
+#[doc(hidden)]
+pub mod fast_hash;
 pub mod features;
 pub mod fs_roots;
 pub mod import;

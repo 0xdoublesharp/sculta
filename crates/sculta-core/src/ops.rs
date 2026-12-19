@@ -12,7 +12,7 @@ use crate::curves::{
 };
 use crate::invariants::MeshInvariants;
 use crate::math::Vec3;
-use crate::mesh::{edge_key, Face, PolyMesh, Tag};
+use crate::mesh::{edge_key, Face, PolyMesh};
 use crate::primitives::make_extrude_2d;
 use crate::selector::{EdgeSelector, FaceSelector};
 use smallvec::{smallvec, SmallVec};
@@ -3179,8 +3179,8 @@ pub fn decimate_mesh(
         ));
     }
     let ratio = target_ratio.max(0.05);
-    let mut tris = decimation_triangles(mesh);
-    let orig_tris = tris.len();
+    let (mut tri_verts, tri_src_face) = decimation_triangles(mesh);
+    let orig_tris = tri_verts.len();
     let mut goal = target_faces
         .map(|tf| tf.max(4))
         .unwrap_or_else(|| ((orig_tris as f64) * ratio).round().max(4.0) as usize);
@@ -3191,11 +3191,11 @@ pub fn decimate_mesh(
     let clean = check_self_intersections(mesh, SELF_INTERSECTION_BUDGET) == OverlapCheck::Clear;
     loop {
         let index = if clean {
-            CollapseIndex::new(mesh.aabb(), &mesh.verts, tris.iter().map(|t| t.0))
+            CollapseIndex::new(mesh.aabb(), &mesh.verts, tri_verts.iter().copied())
         } else {
             None
         };
-        let mut out = decimate_to_goal(mesh, tris, goal, op_id, index);
+        let mut out = decimate_to_goal(mesh, tri_verts, &tri_src_face, goal, op_id, index);
         if !clean {
             return Ok(out);
         }
@@ -3212,35 +3212,46 @@ pub fn decimate_mesh(
             return Ok(original);
         }
         goal = orig_tris - 2 * (collapses / 2);
-        tris = decimation_triangles(mesh);
+        tri_verts = decimation_triangles(mesh).0;
     }
 }
 
-type DecimationTri = ([usize; 3], u16, SmallVec<[Tag; 2]>);
-
-fn decimation_triangles(mesh: &PolyMesh) -> Vec<DecimationTri> {
-    let mut tris = Vec::new();
+fn decimation_triangles(mesh: &PolyMesh) -> (Vec<[u32; 3]>, Vec<u32>) {
+    let mut tri_verts = Vec::with_capacity(mesh.faces.len());
+    let mut tri_src_face = Vec::with_capacity(mesh.faces.len());
     for (fi, f) in mesh.faces.iter().enumerate() {
-        for tri in mesh.triangulate_face(fi) {
-            if tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0] {
-                tris.push((tri, f.mat_id, f.tags.clone()));
+        let fi_u32 = fi as u32;
+        if f.verts.len() == 3 {
+            let (a, b, c) = (f.verts[0], f.verts[1], f.verts[2]);
+            if a != b && b != c && c != a {
+                tri_verts.push([a as u32, b as u32, c as u32]);
+                tri_src_face.push(fi_u32);
+            }
+        } else {
+            for tri in mesh.triangulate_face(fi) {
+                if tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0] {
+                    tri_verts.push([tri[0] as u32, tri[1] as u32, tri[2] as u32]);
+                    tri_src_face.push(fi_u32);
+                }
             }
         }
     }
-    tris
+    (tri_verts, tri_src_face)
 }
 
-fn preserves_incident_normal(t: [usize; 3], verts: &[Vec3], u: usize, v: usize, p: Vec3) -> bool {
-    if t.contains(&u) && t.contains(&v) {
-        return true; // This triangle disappears.
-    }
-    let [a, b, c] = t.map(|i| verts[i]);
-    let old = (b - a).cross(c - a);
-    let old_len = old.len();
-    if old_len < 1e-12 {
-        return true;
-    }
-    let [a, b, c] = t.map(|i| if i == u || i == v { p } else { verts[i] });
+#[inline]
+fn preserves_cached_normal(
+    t: [u32; 3],
+    verts: &[Vec3],
+    u: u32,
+    v: u32,
+    p: Vec3,
+    old: Vec3,
+    old_len: f64,
+) -> bool {
+    let a = if t[0] == u || t[0] == v { p } else { verts[t[0] as usize] };
+    let b = if t[1] == u || t[1] == v { p } else { verts[t[1] as usize] };
+    let c = if t[2] == u || t[2] == v { p } else { verts[t[2] as usize] };
     let new = (b - a).cross(c - a);
     let new_len = new.len();
     new_len >= 1e-12 && old.dot(new) / (old_len * new_len) >= 0.25
@@ -3248,16 +3259,16 @@ fn preserves_incident_normal(t: [usize; 3], verts: &[Vec3], u: usize, v: usize, 
 
 fn decimate_to_goal(
     mesh: &PolyMesh,
-    mut tris: Vec<DecimationTri>,
+    mut tri_verts: Vec<[u32; 3]>,
+    tri_src_face: &[u32],
     goal: usize,
     op_id: u32,
     mut index: Option<CollapseIndex>,
 ) -> PolyMesh {
     use std::cmp::Ordering;
-    use std::collections::{BinaryHeap, HashSet};
 
     let mut verts = mesh.verts.clone();
-    let orig_tris = tris.len();
+    let orig_tris = tri_verts.len();
     // Per-vertex 4x4 symmetric Quadric Error Matrix stored as 10 upper-triangular floats
     #[derive(Clone, Copy, Default)]
     struct Quadric([f64; 10]);
@@ -3304,14 +3315,14 @@ fn decimate_to_goal(
     }
 
     let mut quadrics = vec![Quadric::default(); verts.len()];
-    let mut v_tris: Vec<Vec<usize>> = vec![Vec::new(); verts.len()];
-    let mut alive_tri = vec![true; tris.len()];
+    let mut v_tris: Vec<SmallVec<[u32; 8]>> = vec![SmallVec::new(); verts.len()];
+    let mut alive_tri = vec![true; orig_tris];
     let mut alive_vert = vec![true; verts.len()];
 
-    for (ti, (t, _, _)) in tris.iter().enumerate() {
-        let p0 = verts[t[0]];
-        let p1 = verts[t[1]];
-        let p2 = verts[t[2]];
+    for (ti, &t) in tri_verts.iter().enumerate() {
+        let p0 = verts[t[0] as usize];
+        let p1 = verts[t[1] as usize];
+        let p2 = verts[t[2] as usize];
         let cr = (p1 - p0).cross(p2 - p0);
         let area2 = cr.len();
         if area2 > 1e-12 {
@@ -3319,24 +3330,25 @@ fn decimate_to_goal(
             let nw = cr * scale;
             let dw = -nw.dot(p0);
             let pq = Quadric::from_plane(nw.x, nw.y, nw.z, dw);
-            for &vi in t {
-                quadrics[vi].add_assign(&pq);
+            for vi in t {
+                quadrics[vi as usize].add_assign(&pq);
             }
         }
-        for &vi in t {
-            v_tris[vi].push(ti);
+        let ti_u32 = ti as u32;
+        for vi in t {
+            v_tris[vi as usize].push(ti_u32);
         }
     }
 
     #[derive(Clone, Copy)]
     struct EdgeItem {
         cost: f64,
-        u: usize,
-        v: usize,
+        u: u32,
+        v: u32,
         ver_u: u32,
         ver_v: u32,
-        best_pt: Vec3,
     }
+    const _: () = assert!(std::mem::size_of::<EdgeItem>() == 24);
     impl PartialEq for EdgeItem {
         fn eq(&self, other: &Self) -> bool {
             self.cost.total_cmp(&other.cost) == Ordering::Equal
@@ -3433,33 +3445,132 @@ fn decimate_to_goal(
     };
 
     let mut vert_ver = vec![0u32; verts.len()];
-    let mut seen_edges: HashSet<(usize, usize)> = HashSet::with_capacity(tris.len() * 2);
-    let mut heap: BinaryHeap<EdgeItem> = BinaryHeap::with_capacity(tris.len() * 2);
-
-    for (t, _, _) in &tris {
-        for &(a, b) in &[(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
-            let e = if a < b { (a, b) } else { (b, a) };
-            if seen_edges.insert(e) {
-                let (cost, best_pt) = eval_edge(e.0, e.1, &verts, &quadrics);
-                heap.push(EdgeItem {
-                    cost,
-                    u: e.0,
-                    v: e.1,
-                    ver_u: 0,
-                    ver_v: 0,
-                    best_pt,
-                });
+    // Build every unique undirected edge `(u, w)` with `u < w` directly from `v_tris[u]` using a
+    // dense per-vertex stamp table (no large hash set), then O(E) bottom-up heapify.
+    let mut init_items: Vec<EdgeItem> = Vec::with_capacity((orig_tris * 3) / 2 + 16);
+    {
+        let mut mark: Vec<u32> = vec![0u32; verts.len()];
+        for (u, u_tris) in v_tris.iter().enumerate() {
+            let u_u32 = u as u32;
+            let stamp = u_u32.wrapping_add(1);
+            for &ti_u32 in u_tris {
+                let t = tri_verts[ti_u32 as usize];
+                for w in t {
+                    if w > u_u32 && mark[w as usize] != stamp {
+                        mark[w as usize] = stamp;
+                        let (cost, _) = eval_edge(u, w as usize, &verts, &quadrics);
+                        init_items.push(EdgeItem {
+                            cost,
+                            u: u_u32,
+                            v: w,
+                            ver_u: 0,
+                            ver_v: 0,
+                        });
+                    }
+                }
             }
         }
     }
+    /// 4-ary max-heap: 4 contiguous 24-byte `EdgeItem` children fit inside a single 128-byte
+    /// cache line and halve tree depth relative to a binary heap.
+    struct MaxHeap4<T> {
+        data: Vec<T>,
+    }
+    impl<T: Ord> MaxHeap4<T> {
+        fn from_vec(data: Vec<T>) -> Self {
+            let mut h = Self { data };
+            h.heapify();
+            h
+        }
+
+        #[inline]
+        fn len(&self) -> usize {
+            self.data.len()
+        }
+
+        fn heapify(&mut self) {
+            let n = self.data.len();
+            if n <= 1 {
+                return;
+            }
+            for i in (0..=(n - 2) >> 2).rev() {
+                self.sift_down(i);
+            }
+        }
+
+        #[inline]
+        fn push(&mut self, item: T) {
+            let mut idx = self.data.len();
+            self.data.push(item);
+            while idx > 0 {
+                let parent = (idx - 1) >> 2;
+                if self.data[idx] > self.data[parent] {
+                    self.data.swap(idx, parent);
+                    idx = parent;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        #[inline]
+        fn pop(&mut self) -> Option<T> {
+            if self.data.is_empty() {
+                return None;
+            }
+            let last = self.data.len() - 1;
+            self.data.swap(0, last);
+            let out = self.data.pop();
+            if !self.data.is_empty() {
+                self.sift_down(0);
+            }
+            out
+        }
+
+        #[inline]
+        fn sift_down(&mut self, mut idx: usize) {
+            let n = self.data.len();
+            loop {
+                let c0 = (idx << 2) + 1;
+                if c0 >= n {
+                    break;
+                }
+                let end = (c0 + 4).min(n);
+                let mut best = c0;
+                for c in (c0 + 1)..end {
+                    if self.data[c] > self.data[best] {
+                        best = c;
+                    }
+                }
+                if self.data[best] > self.data[idx] {
+                    self.data.swap(idx, best);
+                    idx = best;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        fn compact(&mut self, keep: impl FnMut(&T) -> bool) {
+            self.data.retain(keep);
+            self.heapify();
+        }
+    }
+
+    let mut heap = MaxHeap4::from_vec(init_items);
 
     let mut live_count = orig_tris;
-    let mut nbrs_u: Vec<usize> = Vec::with_capacity(16);
-    let mut nbrs_v: Vec<usize> = Vec::with_capacity(16);
+    let mut nbrs_u: SmallVec<[u32; 16]> = SmallVec::new();
+    let mut nbrs_v: SmallVec<[u32; 16]> = SmallVec::new();
+    let mut uniq_n: SmallVec<[u32; 16]> = SmallVec::new();
+    let mut inc_tris: SmallVec<[(usize, [u32; 3]); 16]> = SmallVec::new();
+    type SurvNormal = ([u32; 3], Vec3, f64, bool);
+    let mut surv_normals: SmallVec<[SurvNormal; 16]> = SmallVec::new();
 
     while live_count > goal {
         let Some(item) = heap.pop() else { break };
-        let (u, v) = (item.u, item.v);
+        let (u_u32, v_u32) = (item.u, item.v);
+        let (u, v) = (u_u32 as usize, v_u32 as usize);
         if !alive_vert[u]
             || !alive_vert[v]
             || vert_ver[u] != item.ver_u
@@ -3468,21 +3579,23 @@ fn decimate_to_goal(
             continue;
         }
 
-        // Gather neighbors of u and v across live incident triangles
+        // Gather neighbors and live incident triangles of u and v in one fused pass.
         nbrs_u.clear();
         nbrs_v.clear();
+        inc_tris.clear();
         let mut shared_tris = 0usize;
-        for &ti in &v_tris[u] {
+        for &ti_u32 in &v_tris[u] {
+            let ti = ti_u32 as usize;
             if !alive_tri[ti] {
                 continue;
             }
-            let t = tris[ti].0;
-            let has_v = t[0] == v || t[1] == v || t[2] == v;
-            if has_v {
+            let t = tri_verts[ti];
+            inc_tris.push((ti, t));
+            if t[0] == v_u32 || t[1] == v_u32 || t[2] == v_u32 {
                 shared_tris += 1;
             }
-            for &w in &t {
-                if w != u && !nbrs_u.contains(&w) {
+            for w in t {
+                if w != u_u32 && !nbrs_u.contains(&w) {
                     nbrs_u.push(w);
                 }
             }
@@ -3491,12 +3604,16 @@ fn decimate_to_goal(
             // Skip boundary or non-2-manifold edges to guarantee closed manifold preservation
             continue;
         }
-        for &ti in &v_tris[v] {
+        let u_inc_end = inc_tris.len();
+        for &ti_u32 in &v_tris[v] {
+            let ti = ti_u32 as usize;
             if !alive_tri[ti] {
                 continue;
             }
-            for &w in &tris[ti].0 {
-                if w != v && !nbrs_v.contains(&w) {
+            let t = tri_verts[ti];
+            inc_tris.push((ti, t));
+            for w in t {
+                if w != v_u32 && !nbrs_v.contains(&w) {
                     nbrs_v.push(w);
                 }
             }
@@ -3506,10 +3623,10 @@ fn decimate_to_goal(
         // 0-simplex: lk(u) ∩ lk(v) must equal the 2 opposite vertices (c0, c1) of the shared tris.
         // 1-simplex: (c0, c1) cannot simultaneously form surviving triangles with both u and v
         // (which collapses a 4-tri tetrahedron component into two zero-volume opposing triangles).
-        let mut common_verts = [0usize; 2];
+        let mut common_verts = [0u32; 2];
         let mut common = 0usize;
         for &w in &nbrs_u {
-            if w != v && nbrs_v.contains(&w) {
+            if w != v_u32 && nbrs_v.contains(&w) {
                 if common < 2 {
                     common_verts[common] = w;
                 }
@@ -3520,34 +3637,69 @@ fn decimate_to_goal(
             continue;
         }
         let (c0, c1) = (common_verts[0], common_verts[1]);
-        let u_has_c0c1 = v_tris[u].iter().any(|&ti| {
-            alive_tri[ti] && {
-                let t = tris[ti].0;
-                t.contains(&c0) && t.contains(&c1)
-            }
-        });
-        let v_has_c0c1 = v_tris[v].iter().any(|&ti| {
-            alive_tri[ti] && {
-                let t = tris[ti].0;
-                t.contains(&c0) && t.contains(&c1)
-            }
-        });
-        if u_has_c0c1 && v_has_c0c1 {
+        let has_c0c1 = |slice: &[(usize, [u32; 3])]| {
+            slice.iter().any(|&(_, t)| {
+                (t[0] == c0 || t[1] == c0 || t[2] == c0)
+                    && (t[0] == c1 || t[1] == c1 || t[2] == c1)
+            })
+        };
+        if has_c0c1(&inc_tris[..u_inc_end]) && has_c0c1(&inc_tris[u_inc_end..]) {
             continue;
         }
 
-        let incident = v_tris[u].iter().chain(&v_tris[v])
-            .copied().filter(|&ti| alive_tri[ti]).map(|ti| (ti, tris[ti].0));
+        // Recompute optimal collapse target only after staleness + link-condition pass.
+        let (_, best_pt) = eval_edge(u, v, &verts, &quadrics);
+
+        // Cache old normal + length for every surviving incident triangle across fallback candidates.
+        surv_normals.clear();
+        for (k, &(_, t)) in inc_tris.iter().enumerate() {
+            let from_u = k < u_inc_end;
+            let other_v = if from_u { v_u32 } else { u_u32 };
+            if t[0] == other_v || t[1] == other_v || t[2] == other_v {
+                continue;
+            }
+            let p0 = verts[t[0] as usize];
+            let p1 = verts[t[1] as usize];
+            let p2 = verts[t[2] as usize];
+            let old = (p1 - p0).cross(p2 - p0);
+            let old_len = old.len();
+            if old_len >= 1e-12 {
+                surv_normals.push((t, old, old_len, from_u));
+            }
+        }
+
+        let pu = verts[u];
+        let pv = verts[v];
+        let check_normals = |p: Vec3| -> bool {
+            let stay_u = p.x.to_bits() == pu.x.to_bits()
+                && p.y.to_bits() == pu.y.to_bits()
+                && p.z.to_bits() == pu.z.to_bits();
+            let stay_v = p.x.to_bits() == pv.x.to_bits()
+                && p.y.to_bits() == pv.y.to_bits()
+                && p.z.to_bits() == pv.z.to_bits();
+            for &(t, old, old_len, from_u) in &surv_normals {
+                if (from_u && stay_u) || (!from_u && stay_v) {
+                    continue;
+                }
+                if !preserves_cached_normal(t, &verts, u_u32, v_u32, p, old, old_len) {
+                    return false;
+                }
+            }
+            true
+        };
+
         // On a guarded edge an endpoint may keep a thin wall intact even when
         // the QEM optimum crosses it. Apply the same normal check to each point.
-        let endpoints = [verts[u], verts[v]];
+        let endpoints = [pu, pv];
         let fallback = if index.is_some() { &endpoints[..] } else { &[] };
-        let mut candidates = std::iter::once(item.best_pt)
-            .chain(fallback.iter().copied().filter(|&p| p != item.best_pt));
+        let mut candidates = std::iter::once(best_pt)
+            .chain(fallback.iter().copied().filter(|&p| p != best_pt));
         let Some(new_p) = candidates.find(|&p| {
             p.is_finite()
-                && incident.clone().all(|(_, t)| preserves_incident_normal(t, &verts, u, v, p))
-                && index.as_mut().is_none_or(|idx| idx.try_collapse(u, v, p, &verts, incident.clone()))
+                && check_normals(p)
+                && index
+                    .as_mut()
+                    .is_none_or(|idx| idx.try_collapse(u, v, p, &verts, inc_tris.iter().copied()))
         }) else {
             continue;
         };
@@ -3559,44 +3711,54 @@ fn decimate_to_goal(
         vert_ver[u] = vert_ver[u].wrapping_add(1);
 
         let moved = std::mem::take(&mut v_tris[v]);
-        for ti in moved {
+        for ti_u32 in moved {
+            let ti = ti_u32 as usize;
             if !alive_tri[ti] {
                 continue;
             }
-            let t = &mut tris[ti].0;
-            if t[0] == u || t[1] == u || t[2] == u {
+            let t = &mut tri_verts[ti];
+            if t[0] == u_u32 || t[1] == u_u32 || t[2] == u_u32 {
                 alive_tri[ti] = false;
                 live_count = live_count.saturating_sub(1);
             } else {
                 for slot in t.iter_mut() {
-                    if *slot == v {
-                        *slot = u;
+                    if *slot == v_u32 {
+                        *slot = u_u32;
                     }
                 }
-                v_tris[u].push(ti);
+                v_tris[u].push(ti_u32);
             }
         }
-        v_tris[u].retain(|&ti| alive_tri[ti]);
+        v_tris[u].retain(|ti| alive_tri[*ti as usize]);
 
         // Re-score incident edges of u
-        let mut uniq_n: Vec<usize> = Vec::with_capacity(16);
-        for &ti in &v_tris[u] {
-            for &w in &tris[ti].0 {
-                if w != u && alive_vert[w] && !uniq_n.contains(&w) {
+        uniq_n.clear();
+        for &ti_u32 in &v_tris[u] {
+            for w in tri_verts[ti_u32 as usize] {
+                if w != u_u32 && alive_vert[w as usize] && !uniq_n.contains(&w) {
                     uniq_n.push(w);
                 }
             }
         }
-        for w in uniq_n {
-            let (a, b) = if u < w { (u, w) } else { (w, u) };
-            let (cost, best_pt) = eval_edge(a, b, &verts, &quadrics);
+        for &w_u32 in &uniq_n {
+            let (a, b) = if u_u32 < w_u32 { (u_u32, w_u32) } else { (w_u32, u_u32) };
+            let (cost, _) = eval_edge(a as usize, b as usize, &verts, &quadrics);
             heap.push(EdgeItem {
                 cost,
                 u: a,
                 v: b,
-                ver_u: vert_ver[a],
-                ver_v: vert_ver[b],
-                best_pt,
+                ver_u: vert_ver[a as usize],
+                ver_v: vert_ver[b as usize],
+            });
+        }
+        // Periodically compact stale entries so the heap stays hot in L2 cache.
+        if heap.len() > (live_count * 4).max(16_384) {
+            heap.compact(|it| {
+                let (au, av) = (it.u as usize, it.v as usize);
+                alive_vert[au]
+                    && alive_vert[av]
+                    && vert_ver[au] == it.ver_u
+                    && vert_ver[av] == it.ver_v
             });
         }
     }
@@ -3610,12 +3772,13 @@ fn decimate_to_goal(
     out.pivot = mesh.pivot;
     out.render_meta = mesh.render_meta.clone();
     let mut remap: Vec<Option<usize>> = vec![None; verts.len()];
-    for (ti, (t, mat_id, tags)) in tris.into_iter().enumerate() {
+    for (ti, t) in tri_verts.into_iter().enumerate() {
         if !alive_tri[ti] {
             continue;
         }
         let mut nv = SmallVec::<[usize; 4]>::new();
-        for vi in t {
+        for vi_u32 in t {
+            let vi = vi_u32 as usize;
             let mapped = match remap[vi] {
                 Some(id) => id,
                 None => {
@@ -3626,9 +3789,10 @@ fn decimate_to_goal(
             };
             nv.push(mapped);
         }
+        let src_face = &mesh.faces[tri_src_face[ti] as usize];
         let fi = out.add_face(nv, op_id, None);
-        out.faces[fi].mat_id = mat_id;
-        out.faces[fi].tags = tags;
+        out.faces[fi].mat_id = src_face.mat_id;
+        out.faces[fi].tags = src_face.tags.clone();
     }
     if let Some(field) = crate::spatial::CornerColorField::of(mesh) {
         field.paint(&mut out);

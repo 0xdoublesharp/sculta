@@ -2,10 +2,11 @@
 //! persistent topological lineage, and semantic face tags.
 
 use crate::analytic::{AnalyticSurface, SurfaceRef};
+use crate::fast_hash::FastMap;
 use crate::math::{Aabb, Vec3};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub type LineageId = u64;
@@ -65,20 +66,38 @@ impl std::fmt::Display for Tag {
 }
 
 impl From<&str> for Tag {
+    /// Faces are tagged in long runs with the same few names (`imported`, `side`, `top`), so a
+    /// name seen recently on this thread reuses that tag's allocation instead of making a new
+    /// string per face. Besides the allocation this keeps [`PolyMesh::tag_histogram`] on its
+    /// count-by-pointer path, which a mesh of individually allocated equal tags falls off.
     fn from(s: &str) -> Self {
-        Tag(s.into())
+        const RECENT_TAGS: usize = 8;
+        thread_local! {
+            static RECENT: std::cell::RefCell<[Option<Tag>; RECENT_TAGS]> =
+                const { std::cell::RefCell::new([const { None }; RECENT_TAGS]) };
+        }
+        RECENT.with(|cell| {
+            let mut recent = cell.borrow_mut();
+            if let Some(tag) = recent.iter().flatten().find(|tag| tag.as_str() == s) {
+                return tag.clone();
+            }
+            let tag = Tag(s.into());
+            recent.rotate_right(1);
+            recent[0] = Some(tag.clone());
+            tag
+        })
     }
 }
 
 impl From<String> for Tag {
     fn from(s: String) -> Self {
-        Tag(s.into())
+        Tag::from(s.as_str())
     }
 }
 
 impl From<&String> for Tag {
     fn from(s: &String) -> Self {
-        Tag(s.as_str().into())
+        Tag::from(s.as_str())
     }
 }
 
@@ -563,9 +582,9 @@ pub fn edge_key(a: usize, b: usize) -> (usize, usize) {
 #[derive(Debug, Clone)]
 pub struct EdgeAdjacency {
     /// Undirected edge -> list of incident face indices.
-    pub edge_faces: HashMap<(usize, usize), SmallVec<[usize; 2]>>,
+    pub edge_faces: FastMap<(usize, usize), SmallVec<[usize; 2]>>,
     /// Directed half-edge (u, v) -> count of faces using it in that direction.
-    pub directed_counts: HashMap<(usize, usize), usize>,
+    pub directed_counts: FastMap<(usize, usize), usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -836,17 +855,65 @@ impl PolyMesh {
     /// Compute per-face-corner shading normals in flat contiguous buffers `(normals, face_offsets)`
     /// where face `fi`'s corner normals occupy `&normals[face_offsets[fi]..face_offsets[fi + 1]]`.
     pub fn compute_corner_normals_flat(&self) -> (Vec<Vec3>, Vec<usize>) {
-        let nf = self.faces.len();
-        let mut face_offsets: Vec<usize> = Vec::with_capacity(nf + 1);
-        let mut total_corners = 0usize;
-        face_offsets.push(0);
-        for f in &self.faces {
-            total_corners += f.verts.len();
-            face_offsets.push(total_corners);
-        }
+        let (flat, face_offsets, _) = self.compute_corner_normals_inner();
+        (flat, face_offsets)
+    }
 
-        let face_n: Vec<Vec3> = (0..nf).map(|fi| self.face_normal(fi)).collect();
-        let any_degen = face_n.iter().any(|n| n.len_sq() <= 1e-18);
+    /// Compute per-face-corner shading normals together with raw geometric face normals,
+    /// avoiding a second `face_normal` pass in callers like the software preview renderer.
+    pub(crate) fn compute_corner_normals_with_faces(&self) -> (Vec<Vec3>, Vec<Vec3>) {
+        let (flat, _, face_n) = self.compute_corner_normals_inner();
+        (flat, face_n)
+    }
+
+    fn compute_corner_normals_inner(&self) -> (Vec<Vec3>, Vec<usize>, Vec<Vec3>) {
+        let nf = self.faces.len();
+        let nv = self.verts.len();
+        let mut face_offsets: Vec<usize> = Vec::with_capacity(nf + 1);
+        let mut face_n: Vec<Vec3> = Vec::with_capacity(nf);
+        let mut raw_area: Vec<f64> = if self.weighted_normals {
+            Vec::with_capacity(nf)
+        } else {
+            Vec::new()
+        };
+        let mut total_corners = 0usize;
+        let mut any_degen = false;
+        face_offsets.push(0);
+
+        // Single fused pass: corner offsets, geometric face normal, and face area (one sqrt per face).
+        for f in &self.faces {
+            let fv = &f.verts;
+            let n = fv.len();
+            total_corners += n;
+            face_offsets.push(total_corners);
+
+            let (normal, area) = if n < 3 {
+                (Vec3::ZERO, 0.0)
+            } else {
+                let v0 = self.verts[fv[0]];
+                let cross = if n == 3 {
+                    (self.verts[fv[1]] - v0).cross(self.verts[fv[2]] - v0)
+                } else if n == 4 {
+                    (self.verts[fv[2]] - v0).cross(self.verts[fv[3]] - self.verts[fv[1]])
+                } else {
+                    let mut sum = Vec3::ZERO;
+                    for k in 1..(n - 1) {
+                        sum += (self.verts[fv[k]] - v0).cross(self.verts[fv[k + 1]] - v0);
+                    }
+                    sum
+                };
+                let len = cross.len();
+                let nrm = if len > 1e-15 { cross / len } else { Vec3::ZERO };
+                (nrm, 0.5 * len)
+            };
+            if normal.len_sq() <= 1e-18 {
+                any_degen = true;
+            }
+            face_n.push(normal);
+            if self.weighted_normals {
+                raw_area.push(area.max(1e-12));
+            }
+        }
 
         if self.smooth_angle_deg.is_none() && !any_degen {
             let mut flat = Vec::with_capacity(total_corners);
@@ -856,31 +923,193 @@ impl PolyMesh {
                     flat.push(n);
                 }
             }
-            return (flat, face_offsets);
+            return (flat, face_offsets, face_n);
         }
 
-        let cos_thresh = self
-            .smooth_angle_deg
-            .map(|deg| deg.clamp(0.0, 180.0).to_radians().cos());
-        let raw_area: Vec<f64> = if self.weighted_normals || any_degen {
-            (0..nf).map(|fi| self.face_area(fi).max(1e-12)).collect()
-        } else {
-            vec![1.0; nf]
+        if any_degen && raw_area.is_empty() {
+            raw_area = (0..nf).map(|fi| self.face_area(fi).max(1e-12)).collect();
+        }
+
+        // Flat CSR vertex -> incident `(face_idx, global_corner_idx)` table (2 allocations vs V Vecs).
+        let mut v_ptr = vec![0u32; nv + 1];
+        for f in &self.faces {
+            for &vi in &f.verts {
+                if vi < nv {
+                    v_ptr[vi + 1] += 1;
+                }
+            }
+        }
+        for i in 0..nv {
+            v_ptr[i + 1] += v_ptr[i];
+        }
+        let mut v_fill = v_ptr[..nv].to_vec();
+        let mut v_inc: Vec<(u32, u32)> = vec![(0, 0); v_ptr[nv] as usize];
+        for (fi, f) in self.faces.iter().enumerate() {
+            let base = face_offsets[fi];
+            let fi32 = fi as u32;
+            for (ci, &vi) in f.verts.iter().enumerate() {
+                if vi < nv {
+                    let slot = v_fill[vi] as usize;
+                    v_inc[slot] = (fi32, (base + ci) as u32);
+                    v_fill[vi] += 1;
+                }
+            }
+        }
+
+        let Some(smooth_deg) = self.smooth_angle_deg else {
+            // Flat shading with degenerate-face fallback from valid incident faces.
+            let fn_valid: Vec<bool> = face_n.iter().map(|n| n.len_sq() > 1e-18).collect();
+            let incident_fallback = |vi: usize| -> Vec3 {
+                let mut acc = Vec3::ZERO;
+                if vi < nv {
+                    for &(nfi_u32, _) in &v_inc[v_ptr[vi] as usize..v_ptr[vi + 1] as usize] {
+                        let nfi = nfi_u32 as usize;
+                        if fn_valid[nfi] {
+                            acc += face_n[nfi] * raw_area[nfi];
+                        }
+                    }
+                }
+                acc
+            };
+            let mut flat = Vec::with_capacity(total_corners);
+            for (fi, f) in self.faces.iter().enumerate() {
+                if fn_valid[fi] {
+                    let n = face_n[fi].normalized();
+                    for _ in 0..f.verts.len() {
+                        flat.push(n);
+                    }
+                } else {
+                    for &vi in &f.verts {
+                        let fb = incident_fallback(vi);
+                        let n = if fb.len_sq() > 1e-18 {
+                            fb.normalized()
+                        } else {
+                            let mut face_fb = Vec3::ZERO;
+                            for &ovi in &f.verts {
+                                face_fb += incident_fallback(ovi);
+                            }
+                            if face_fb.len_sq() > 1e-18 {
+                                face_fb.normalized()
+                            } else {
+                                Vec3::Z
+                            }
+                        };
+                        flat.push(n);
+                    }
+                }
+            }
+            return (flat, face_offsets, face_n);
         };
-        let is_bevel_face: Vec<bool> = if self.weighted_normals {
-            self.faces
-                .iter()
-                .map(|f| f.has_tag("bevel") || f.has_tag("bevel_corner"))
-                .collect()
+
+        let clamped_deg = smooth_deg.clamp(0.0, 180.0);
+        let angle_rad = clamped_deg.to_radians();
+        let thresh = angle_rad.cos() - 1e-6;
+        // Triangle inequality on the unit sphere: if every incident face normal lies within
+        // `0.5 * angle_rad` of `n_ref`, every pair of incident normals is within `angle_rad`.
+        let cos_half_check = if clamped_deg >= 180.0 {
+            -2.0
         } else {
-            vec![false; nf]
+            (0.5 * angle_rad).cos() + 1e-9
         };
+
+        let mut is_bevel_face: Vec<bool> = Vec::new();
+        let mut any_bevel = false;
+        if self.weighted_normals {
+            is_bevel_face.reserve(nf);
+            for f in &self.faces {
+                let bev = f.has_tag("bevel") || f.has_tag("bevel_corner");
+                any_bevel |= bev;
+                is_bevel_face.push(bev);
+            }
+        }
 
         // Group edge-connected coplanar faces (`dihedral < ~0.08°`) with matching bevel-ness so
         // boolean triangulation into uneven sliver triangles never skews planar CAD shading normals.
-        let (face_eff_n, face_eff_area): (Vec<Vec3>, Vec<f64>) =
-            if self.weighted_normals && cos_thresh.is_some() && nf > 0 {
-                let adj = self.build_adjacency();
+        // Uses a flat O(V + E) counting-sort undirected edge table (zero HashMaps).
+        let (cluster_eff_n, face_eff_area): (Option<Vec<Vec3>>, Vec<f64>) =
+            if self.weighted_normals && nf > 0 {
+                let mut u_start: Vec<u32> = vec![0; nv + 1];
+                for f in &self.faces {
+                    let fv = &f.verts;
+                    let m = fv.len();
+                    if m == 3 {
+                        let (a, b, c) = (fv[0], fv[1], fv[2]);
+                        for (u, v) in [(a, b), (b, c), (c, a)] {
+                            if u != v && u < nv && v < nv {
+                                u_start[u.min(v) + 1] += 1;
+                            }
+                        }
+                    } else {
+                        for i in 0..m {
+                            let u = fv[i];
+                            let v = fv[if i + 1 == m { 0 } else { i + 1 }];
+                            if u != v && u < nv && v < nv {
+                                u_start[u.min(v) + 1] += 1;
+                            }
+                        }
+                    }
+                }
+                for i in 0..nv {
+                    u_start[i + 1] += u_start[i];
+                }
+                let mut u_fill: Vec<u32> = u_start[..nv].to_vec();
+                let mut edge_adj: Vec<(u32, u32)> = vec![(0, 0); u_start[nv] as usize];
+                for (fi, f) in self.faces.iter().enumerate() {
+                    let fi32 = fi as u32;
+                    let fv = &f.verts;
+                    let m = fv.len();
+                    if m == 3 {
+                        let (a, b, c) = (fv[0], fv[1], fv[2]);
+                        for (u, v) in [(a, b), (b, c), (c, a)] {
+                            if u != v && u < nv && v < nv {
+                                let (lo, hi) = if u < v {
+                                    (u, v as u32)
+                                } else {
+                                    (v, u as u32)
+                                };
+                                let slot = u_fill[lo] as usize;
+                                u_fill[lo] += 1;
+                                edge_adj[slot] = (hi, fi32);
+                            }
+                        }
+                    } else {
+                        for i in 0..m {
+                            let u = fv[i];
+                            let v = fv[if i + 1 == m { 0 } else { i + 1 }];
+                            if u != v && u < nv && v < nv {
+                                let (lo, hi) = if u < v {
+                                    (u, v as u32)
+                                } else {
+                                    (v, u as u32)
+                                };
+                                let slot = u_fill[lo] as usize;
+                                u_fill[lo] += 1;
+                                edge_adj[slot] = (hi, fi32);
+                            }
+                        }
+                    }
+                }
+                for k in 0..nv {
+                    let bucket = &mut edge_adj[u_start[k] as usize..u_start[k + 1] as usize];
+                    let blen = bucket.len();
+                    if blen > 1 {
+                        if blen <= 16 {
+                            // Stable insertion sort by `hi` preserves ascending `fi` order.
+                            for i in 1..blen {
+                                let key = bucket[i];
+                                let mut j = i;
+                                while j > 0 && bucket[j - 1].0 > key.0 {
+                                    bucket[j] = bucket[j - 1];
+                                    j -= 1;
+                                }
+                                bucket[j] = key;
+                            }
+                        } else {
+                            bucket.sort_unstable();
+                        }
+                    }
+                }
+
                 let mut cid = vec![usize::MAX; nf];
                 let mut c_area: Vec<f64> = Vec::new();
                 let mut c_nrm: Vec<Vec3> = Vec::new();
@@ -897,7 +1126,7 @@ impl PolyMesh {
                         c_nrm.push(Vec3::ZERO);
                         continue;
                     }
-                    let bev_seed = is_bevel_face[seed];
+                    let bev_seed = any_bevel && is_bevel_face[seed];
                     let mut sum_a = 0.0;
                     let mut sum_n = Vec3::ZERO;
                     queue.clear();
@@ -909,18 +1138,38 @@ impl PolyMesh {
                         let verts = &self.faces[cur].verts;
                         let m = verts.len();
                         for i in 0..m {
-                            let ek = edge_key(verts[i], verts[(i + 1) % m]);
-                            if let Some(inc) = adj.edge_faces.get(&ek) {
-                                for &nb in inc {
-                                    if cid[nb] == usize::MAX
-                                        && is_bevel_face[nb] == bev_seed
-                                        && face_n[nb].len_sq() > 1e-18
-                                        && n_seed.dot(face_n[nb]) >= 1.0 - 1e-6
-                                    {
-                                        cid[nb] = id;
-                                        queue.push(nb);
-                                    }
+                            let u = verts[i];
+                            let v = verts[if i + 1 == m { 0 } else { i + 1 }];
+                            if u == v || u >= nv || v >= nv {
+                                continue;
+                            }
+                            let (lo, hi) = if u < v {
+                                (u, v as u32)
+                            } else {
+                                (v, u as u32)
+                            };
+                            let bucket =
+                                &edge_adj[u_start[lo] as usize..u_start[lo + 1] as usize];
+                            let mut idx = if bucket.len() <= 16 {
+                                let mut p = 0;
+                                while p < bucket.len() && bucket[p].0 < hi {
+                                    p += 1;
                                 }
+                                p
+                            } else {
+                                bucket.partition_point(|&(bh, _)| bh < hi)
+                            };
+                            while idx < bucket.len() && bucket[idx].0 == hi {
+                                let nb = bucket[idx].1 as usize;
+                                if cid[nb] == usize::MAX
+                                    && (!any_bevel || is_bevel_face[nb] == bev_seed)
+                                    && face_n[nb].len_sq() > 1e-18
+                                    && n_seed.dot(face_n[nb]) >= 1.0 - 1e-6
+                                {
+                                    cid[nb] = id;
+                                    queue.push(nb);
+                                }
+                                idx += 1;
                             }
                         }
                     }
@@ -933,36 +1182,11 @@ impl PolyMesh {
                 }
                 let eff_n = (0..nf).map(|fi| c_nrm[cid[fi]]).collect();
                 let eff_a = (0..nf).map(|fi| c_area[cid[fi]]).collect();
-                (eff_n, eff_a)
+                (Some(eff_n), eff_a)
             } else {
-                (face_n, raw_area.clone())
+                (None, Vec::new())
             };
-
-        // Flat CSR vertex -> incident `(face_idx, global_corner_idx)` table (2 allocations vs V Vecs).
-        let nv = self.verts.len();
-        let mut v_ptr = vec![0u32; nv + 1];
-        for f in &self.faces {
-            for &vi in &f.verts {
-                if vi < nv {
-                    v_ptr[vi + 1] += 1;
-                }
-            }
-        }
-        for i in 0..nv {
-            v_ptr[i + 1] += v_ptr[i];
-        }
-        let mut v_fill = v_ptr.clone();
-        let mut v_inc: Vec<(u32, u32)> = vec![(0, 0); v_ptr[nv] as usize];
-        for (fi, f) in self.faces.iter().enumerate() {
-            let base = face_offsets[fi];
-            for (ci, &vi) in f.verts.iter().enumerate() {
-                if vi < nv {
-                    let slot = v_fill[vi] as usize;
-                    v_inc[slot] = (fi as u32, (base + ci) as u32);
-                    v_fill[vi] += 1;
-                }
-            }
-        }
+        let face_eff_n: &[Vec3] = cluster_eff_n.as_deref().unwrap_or(&face_n);
 
         // Precompute `(area * opening_angle) * face_eff_n` once per corner instead of `valence` times!
         let mut corner_weighted_n = vec![Vec3::ZERO; total_corners];
@@ -973,100 +1197,198 @@ impl PolyMesh {
                 continue;
             }
             fn_valid[fi] = true;
-            if cos_thresh.is_some() {
-                let base = face_offsets[fi];
-                let k = f.verts.len();
-                let w_base = if self.weighted_normals {
-                    face_eff_area[fi]
+            let base = face_offsets[fi];
+            let fv = &f.verts;
+            let k = fv.len();
+            let w_base = if self.weighted_normals {
+                face_eff_area[fi]
+            } else {
+                1.0
+            };
+            let scaled = fn0 * w_base;
+            if k == 3 {
+                let p0 = self.verts[fv[0]];
+                let p1 = self.verts[fv[1]];
+                let p2 = self.verts[fv[2]];
+                let e0 = p1 - p0;
+                let e1 = p2 - p1;
+                let e2 = p0 - p2;
+                let l0 = e0.len();
+                let l1 = e1.len();
+                let l2 = e2.len();
+                let (ang0, ang1, ang2) = if l0 > 1e-15 && l1 > 1e-15 && l2 > 1e-15 {
+                    let inv0 = 1.0 / l0;
+                    let inv1 = 1.0 / l1;
+                    let inv2 = 1.0 / l2;
+                    let a0 = (-e2.dot(e0) * inv2 * inv0).clamp(-1.0, 1.0).acos();
+                    let a1 = (-e0.dot(e1) * inv0 * inv1).clamp(-1.0, 1.0).acos();
+                    let a2 = (std::f64::consts::PI - a0 - a1).max(0.0);
+                    (a0.max(1e-4), a1.max(1e-4), a2.max(1e-4))
                 } else {
-                    1.0
+                    let inv0 = if l0 > 1e-15 { 1.0 / l0 } else { 0.0 };
+                    let inv1 = if l1 > 1e-15 { 1.0 / l1 } else { 0.0 };
+                    let inv2 = if l2 > 1e-15 { 1.0 / l2 } else { 0.0 };
+                    let a0 = (-e2.dot(e0) * inv2 * inv0).clamp(-1.0, 1.0).acos().max(1e-4);
+                    let a1 = (-e0.dot(e1) * inv0 * inv1).clamp(-1.0, 1.0).acos().max(1e-4);
+                    let a2 = (-e1.dot(e2) * inv1 * inv2).clamp(-1.0, 1.0).acos().max(1e-4);
+                    (a0, a1, a2)
                 };
+                corner_weighted_n[base] = scaled * ang0;
+                corner_weighted_n[base + 1] = scaled * ang1;
+                corner_weighted_n[base + 2] = scaled * ang2;
+            } else if k > 3 {
                 for ci in 0..k {
-                    let mut w = w_base;
-                    if k >= 3 {
-                        let p = self.verts[f.verts[ci]];
-                        let prev = self.verts[f.verts[(ci + k - 1) % k]];
-                        let next = self.verts[f.verts[(ci + 1) % k]];
-                        let e1 = (prev - p).normalized();
-                        let e2 = (next - p).normalized();
-                        let ang = e1.dot(e2).clamp(-1.0, 1.0).acos().max(1e-4);
-                        w *= ang;
-                    }
-                    corner_weighted_n[base + ci] = fn0 * w;
+                    let p = self.verts[fv[ci]];
+                    let prev = self.verts[fv[if ci == 0 { k - 1 } else { ci - 1 }]];
+                    let next = self.verts[fv[if ci + 1 == k { 0 } else { ci + 1 }]];
+                    let e1 = (prev - p).normalized();
+                    let e2 = (next - p).normalized();
+                    let ang = e1.dot(e2).clamp(-1.0, 1.0).acos().max(1e-4);
+                    corner_weighted_n[base + ci] = scaled * ang;
                 }
+            } else {
+                corner_weighted_n[base..base + k].fill(scaled);
             }
         }
 
-        let incident_fallback = |vi: usize| -> Vec3 {
-            let mut acc = Vec3::ZERO;
-            if vi < nv {
-                for &(nfi_u32, _) in &v_inc[v_ptr[vi] as usize..v_ptr[vi + 1] as usize] {
+        // Vertex-centric corner normal accumulation with O(d) smooth-fan fast path.
+        let mut flat = vec![Vec3::Z; total_corners];
+        for vi in 0..nv {
+            let inc = &v_inc[v_ptr[vi] as usize..v_ptr[vi + 1] as usize];
+            if inc.is_empty() {
+                continue;
+            }
+            let first_fi = inc[0].0 as usize;
+            let mut all_smooth = fn_valid[first_fi] && (!any_bevel || !is_bevel_face[first_fi]);
+            let n_ref = face_eff_n[first_fi];
+            let mut max_area = if all_smooth && self.weighted_normals {
+                face_eff_area[first_fi]
+            } else {
+                0.0
+            };
+            if all_smooth {
+                for &(nfi_u32, _) in &inc[1..] {
                     let nfi = nfi_u32 as usize;
-                    if fn_valid[nfi] {
-                        acc += face_eff_n[nfi] * raw_area[nfi];
+                    if !fn_valid[nfi]
+                        || (any_bevel && is_bevel_face[nfi])
+                        || n_ref.dot(face_eff_n[nfi]) < cos_half_check
+                    {
+                        all_smooth = false;
+                        break;
+                    }
+                    if self.weighted_normals {
+                        max_area = max_area.max(face_eff_area[nfi]);
                     }
                 }
             }
-            acc
-        };
-
-        let mut flat = Vec::with_capacity(total_corners);
-        for (fi, f) in self.faces.iter().enumerate() {
-            let fn0 = face_eff_n[fi];
-            let fn0_valid = fn_valid[fi];
-            for &vi in &f.verts {
+            if all_smooth {
                 let mut acc = Vec3::ZERO;
-                if let Some(ct) = cos_thresh {
-                    let thresh = ct - 1e-6;
-                    if fn0_valid && vi < nv {
-                        let inc = &v_inc[v_ptr[vi] as usize..v_ptr[vi + 1] as usize];
-                        let (mut max_primary_area, mut max_any_area) = (0.0f64, 0.0f64);
-                        if self.weighted_normals {
-                            for &(nfi_u32, _) in inc {
-                                let nfi = nfi_u32 as usize;
-                                if fn_valid[nfi] && fn0.dot(face_eff_n[nfi]) >= thresh {
-                                    let a = face_eff_area[nfi];
-                                    max_any_area = max_any_area.max(a);
-                                    if !is_bevel_face[nfi] {
-                                        max_primary_area = max_primary_area.max(a);
-                                    }
+                if self.weighted_normals {
+                    for &(nfi_u32, ngci_u32) in inc {
+                        let nfi = nfi_u32 as usize;
+                        if face_eff_area[nfi] * 16.0 >= max_area {
+                            acc += corner_weighted_n[ngci_u32 as usize];
+                        }
+                    }
+                } else {
+                    for &(_, ngci_u32) in inc {
+                        acc += corner_weighted_n[ngci_u32 as usize];
+                    }
+                }
+                if acc.len_sq() > 1e-18 {
+                    let n = acc.normalized();
+                    for &(_, gci_u32) in inc {
+                        flat[gci_u32 as usize] = n;
+                    }
+                } else {
+                    for &(fi_u32, gci_u32) in inc {
+                        flat[gci_u32 as usize] = face_eff_n[fi_u32 as usize].normalized();
+                    }
+                }
+                continue;
+            }
+
+            // Creased, bevel-split, or degenerate-adjacent vertex: exact per-corner accumulation.
+            for &(fi_u32, gci_u32) in inc {
+                let fi = fi_u32 as usize;
+                if !fn_valid[fi] {
+                    continue;
+                }
+                let fn0 = face_eff_n[fi];
+                let mut acc = Vec3::ZERO;
+                let (mut max_primary_area, mut max_any_area) = (0.0f64, 0.0f64);
+                if self.weighted_normals {
+                    if any_bevel {
+                        for &(nfi_u32, _) in inc {
+                            let nfi = nfi_u32 as usize;
+                            if fn_valid[nfi] && fn0.dot(face_eff_n[nfi]) >= thresh {
+                                let a = face_eff_area[nfi];
+                                max_any_area = max_any_area.max(a);
+                                if !is_bevel_face[nfi] {
+                                    max_primary_area = max_primary_area.max(a);
                                 }
                             }
                         }
-                        for &(nfi_u32, ngci_u32) in inc {
+                    } else {
+                        for &(nfi_u32, _) in inc {
                             let nfi = nfi_u32 as usize;
                             if fn_valid[nfi] && fn0.dot(face_eff_n[nfi]) >= thresh {
-                                if self.weighted_normals {
-                                    // G1 fillet-rail & dominant CAD plane normal locking:
-                                    // Primary (non-bevel) CAD planes never absorb chord error from
-                                    // `bevel` strips or micro-chamfers >= 16x smaller in coplanar area,
-                                    // while adjacent fillet rail corners snap cleanly to the primary plane.
-                                    if max_primary_area > 0.0 {
-                                        if is_bevel_face[nfi]
-                                            || face_eff_area[nfi] * 16.0 < max_primary_area
-                                        {
-                                            continue;
-                                        }
-                                    } else if face_eff_area[nfi] * 16.0 < max_any_area {
-                                        continue;
-                                    }
-                                }
-                                acc += corner_weighted_n[ngci_u32 as usize];
+                                max_primary_area = max_primary_area.max(face_eff_area[nfi]);
                             }
                         }
                     }
-                } else if fn0_valid {
-                    acc = fn0;
                 }
-
-                let n = if acc.len_sq() > 1e-18 {
+                for &(nfi_u32, ngci_u32) in inc {
+                    let nfi = nfi_u32 as usize;
+                    if fn_valid[nfi] && fn0.dot(face_eff_n[nfi]) >= thresh {
+                        if self.weighted_normals {
+                            // G1 fillet-rail & dominant CAD plane normal locking:
+                            // Primary (non-bevel) CAD planes never absorb chord error from
+                            // `bevel` strips or micro-chamfers >= 16x smaller in coplanar area,
+                            // while adjacent fillet rail corners snap cleanly to the primary plane.
+                            if max_primary_area > 0.0 {
+                                if (any_bevel && is_bevel_face[nfi])
+                                    || face_eff_area[nfi] * 16.0 < max_primary_area
+                                {
+                                    continue;
+                                }
+                            } else if face_eff_area[nfi] * 16.0 < max_any_area {
+                                continue;
+                            }
+                        }
+                        acc += corner_weighted_n[ngci_u32 as usize];
+                    }
+                }
+                flat[gci_u32 as usize] = if acc.len_sq() > 1e-18 {
                     acc.normalized()
-                } else if fn0_valid {
-                    fn0.normalized()
                 } else {
-                    // Degenerate/collinear sliver face: inherit unit normal from incident valid faces
+                    fn0.normalized()
+                };
+            }
+        }
+
+        if any_degen {
+            let incident_fallback = |vi: usize| -> Vec3 {
+                let mut acc = Vec3::ZERO;
+                if vi < nv {
+                    for &(nfi_u32, _) in &v_inc[v_ptr[vi] as usize..v_ptr[vi + 1] as usize] {
+                        let nfi = nfi_u32 as usize;
+                        if fn_valid[nfi] {
+                            acc += face_eff_n[nfi] * raw_area[nfi];
+                        }
+                    }
+                }
+                acc
+            };
+            for (fi, f) in self.faces.iter().enumerate() {
+                if fn_valid[fi] {
+                    continue;
+                }
+                let base = face_offsets[fi];
+                for (ci, &vi) in f.verts.iter().enumerate() {
+                    // Degenerate/collinear sliver face: inherit unit normal from incident valid faces.
                     let fb = incident_fallback(vi);
-                    if fb.len_sq() > 1e-18 {
+                    flat[base + ci] = if fb.len_sq() > 1e-18 {
                         fb.normalized()
                     } else {
                         let mut face_fb = Vec3::ZERO;
@@ -1078,12 +1400,12 @@ impl PolyMesh {
                         } else {
                             Vec3::Z
                         }
-                    }
-                };
-                flat.push(n);
+                    };
+                }
             }
         }
-        (flat, face_offsets)
+
+        (flat, face_offsets, face_n)
     }
 
     /// Compute per-face-corner shading normals respecting `smooth_angle_deg` and `weighted_normals`.
@@ -1114,7 +1436,8 @@ impl PolyMesh {
             let v1 = self.verts[fv[1]];
             let v2 = self.verts[fv[2]];
             let v3 = self.verts[fv[3]];
-            let normal = self.face_normal(fi);
+            // Algebraic identity: `(v2 - v0) × (v3 - v1)` has the exact direction/sign of the quad Newell normal.
+            let normal = (v2 - v0).cross(v3 - v1);
             let split02_ok = (v1 - v0).cross(v2 - v0).dot(normal) >= 0.0
                 && (v2 - v0).cross(v3 - v0).dot(normal) >= 0.0;
             let split13_ok = (v2 - v1).cross(v3 - v1).dot(normal) >= 0.0
@@ -1360,8 +1683,11 @@ impl PolyMesh {
     }
 
     pub fn build_adjacency(&self) -> EdgeAdjacency {
-        let mut edge_faces: HashMap<(usize, usize), SmallVec<[usize; 2]>> = HashMap::new();
-        let mut directed_counts: HashMap<(usize, usize), usize> = HashMap::new();
+        // Sized up front: a closed mesh has half as many edges as face corners, an open one more.
+        let corners: usize = self.faces.iter().map(|f| f.verts.len()).sum();
+        let mut edge_faces: FastMap<(usize, usize), SmallVec<[usize; 2]>> =
+            crate::fast_hash::map_with_capacity(corners / 2 + corners / 8);
+        let mut directed_counts: FastMap<(usize, usize), usize> = crate::fast_hash::map_with_capacity(corners);
         for (fi, f) in self.faces.iter().enumerate() {
             let n = f.verts.len();
             for i in 0..n {
@@ -1402,12 +1728,12 @@ impl PolyMesh {
         }
         if n == 4 {
             // For concave quads, only one diagonal stays inside the face; check signed triangle
-            // orientations against the Newell face normal before choosing the shorter diagonal.
+            // orientations against the quad Newell normal `(v2 - v0) × (v3 - v1)` before choosing the shorter diagonal.
             let v0 = self.verts[fv[0]];
             let v1 = self.verts[fv[1]];
             let v2 = self.verts[fv[2]];
             let v3 = self.verts[fv[3]];
-            let normal = self.face_normal(fi);
+            let normal = (v2 - v0).cross(v3 - v1);
             let split02_ok = (v1 - v0).cross(v2 - v0).dot(normal) >= 0.0
                 && (v2 - v0).cross(v3 - v0).dot(normal) >= 0.0;
             let split13_ok = (v2 - v1).cross(v3 - v1).dot(normal) >= 0.0
@@ -1871,7 +2197,7 @@ const WELD_SCAN_WINDOW: usize = 2048;
 
 struct WeldIndex {
     h: f64,
-    heads: HashMap<(i64, i64), usize>,
+    heads: FastMap<(i64, i64), usize>,
     prev: Vec<usize>,
     last_x: f64,
 }
@@ -1893,7 +2219,7 @@ impl WeldIndex {
         }
         let mut index = Self {
             h,
-            heads: HashMap::with_capacity(reps.len()),
+            heads: crate::fast_hash::map_with_capacity(reps.len()),
             prev: Vec::with_capacity(reps.len()),
             last_x: reps.last().map_or(f64::NEG_INFINITY, |p| p.x),
         };

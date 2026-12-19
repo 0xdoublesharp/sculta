@@ -233,38 +233,21 @@ fn triplanar_uv(p: Vec3, n: Vec3) -> [f32; 2] {
 }
 
 #[inline]
-fn normalize_f32_unit(n: [f32; 3], fallback: [f32; 3], yup: bool) -> [f32; 3] {
+fn try_normalize_f32_unit(n: [f32; 3]) -> Option<[f32; 3]> {
     if n[0].is_finite() && n[1].is_finite() && n[2].is_finite() {
         let l2 = (n[0] as f64) * (n[0] as f64)
             + (n[1] as f64) * (n[1] as f64)
             + (n[2] as f64) * (n[2] as f64);
         if l2 > 1e-12 {
             let inv = 1.0 / l2.sqrt();
-            return [
+            return Some([
                 (n[0] as f64 * inv) as f32,
                 (n[1] as f64 * inv) as f32,
                 (n[2] as f64 * inv) as f32,
-            ];
+            ]);
         }
     }
-    if fallback[0].is_finite() && fallback[1].is_finite() && fallback[2].is_finite() {
-        let l2 = (fallback[0] as f64) * (fallback[0] as f64)
-            + (fallback[1] as f64) * (fallback[1] as f64)
-            + (fallback[2] as f64) * (fallback[2] as f64);
-        if l2 > 1e-12 {
-            let inv = 1.0 / l2.sqrt();
-            return [
-                (fallback[0] as f64 * inv) as f32,
-                (fallback[1] as f64 * inv) as f32,
-                (fallback[2] as f64 * inv) as f32,
-            ];
-        }
-    }
-    if yup {
-        [0.0, 1.0, 0.0]
-    } else {
-        [0.0, 0.0, 1.0]
-    }
+    None
 }
 
 struct PackedGlbPrim {
@@ -373,17 +356,6 @@ fn compute_group_tangents(
 
     let mut tan1 = vec![[0.0f64; 3]; v_cnt];
     let mut tan2 = vec![[0.0f64; 3]; v_cnt];
-    let corner_angle = |a: [f64; 3], b: [f64; 3], c: [f64; 3]| -> f64 {
-        let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-        let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-        let l1 = (e1[0] * e1[0] + e1[1] * e1[1] + e1[2] * e1[2]).sqrt();
-        let l2 = (e2[0] * e2[0] + e2[1] * e2[1] + e2[2] * e2[2]).sqrt();
-        if l1 <= 1e-15 || l2 <= 1e-15 {
-            return 0.0;
-        }
-        let cos_a = ((e1[0] * e2[0] + e1[1] * e2[1] + e1[2] * e2[2]) / (l1 * l2)).clamp(-1.0, 1.0);
-        cos_a.acos()
-    };
 
     for tri in indices.chunks_exact(3) {
         let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
@@ -435,9 +407,42 @@ fn compute_group_tangents(
         if tl > 1e-15 {
             tdir = [tdir[0] / tl, tdir[1] / tl, tdir[2] / tl];
         }
-        let w0 = corner_angle(p0, p1, p2);
-        let w1 = corner_angle(p1, p2, p0);
-        let w2 = corner_angle(p2, p0, p1);
+        let dp12 = [p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2]];
+        let l01 = (dp1[0] * dp1[0] + dp1[1] * dp1[1] + dp1[2] * dp1[2]).sqrt();
+        let l02 = (dp2[0] * dp2[0] + dp2[1] * dp2[1] + dp2[2] * dp2[2]).sqrt();
+        let l12 = (dp12[0] * dp12[0] + dp12[1] * dp12[1] + dp12[2] * dp12[2]).sqrt();
+        let (w0, w1, w2) = if l01 > 1e-15 && l02 > 1e-15 && l12 > 1e-15 {
+            let a0 = ((dp1[0] * dp2[0] + dp1[1] * dp2[1] + dp1[2] * dp2[2]) / (l01 * l02))
+                .clamp(-1.0, 1.0)
+                .acos();
+            let a1 = ((-(dp1[0] * dp12[0] + dp1[1] * dp12[1] + dp1[2] * dp12[2])) / (l12 * l01))
+                .clamp(-1.0, 1.0)
+                .acos();
+            (a0, a1, (PI - a0 - a1).max(0.0))
+        } else {
+            let a0 = if l01 > 1e-15 && l02 > 1e-15 {
+                ((dp1[0] * dp2[0] + dp1[1] * dp2[1] + dp1[2] * dp2[2]) / (l01 * l02))
+                    .clamp(-1.0, 1.0)
+                    .acos()
+            } else {
+                0.0
+            };
+            let a1 = if l12 > 1e-15 && l01 > 1e-15 {
+                ((-(dp1[0] * dp12[0] + dp1[1] * dp12[1] + dp1[2] * dp12[2])) / (l12 * l01))
+                    .clamp(-1.0, 1.0)
+                    .acos()
+            } else {
+                0.0
+            };
+            let a2 = if l02 > 1e-15 && l12 > 1e-15 {
+                ((dp2[0] * dp12[0] + dp2[1] * dp12[1] + dp2[2] * dp12[2]) / (l02 * l12))
+                    .clamp(-1.0, 1.0)
+                    .acos()
+            } else {
+                0.0
+            };
+            (a0, a1, a2)
+        };
         for (vi, w) in [(i0, w0), (i1, w1), (i2, w2)] {
             tan1[vi][0] += sdir[0] * w;
             tan1[vi][1] += sdir[1] * w;
@@ -532,29 +537,45 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
     }
     let (corner_normals_flat, corner_offsets) = mesh.compute_corner_normals_flat();
 
-    type WeldKey = ([i64; 3], [i64; 3], [u32; 2], [u16; 4]);
+    let n_verts = mesh.verts.len();
+    let mut vert_p: Vec<[f32; 3]> = Vec::with_capacity(n_verts);
+    let mut vert_qpos: Vec<[i64; 3]> = Vec::with_capacity(n_verts);
+    for &v_raw in &mesh.verts {
+        let p = conv(v_raw * scale);
+        vert_p.push(p);
+        vert_qpos.push([
+            (p[0] as f64 * pos_quant).round() as i64,
+            (p[1] as f64 * pos_quant).round() as i64,
+            (p[2] as f64 * pos_quant).round() as i64,
+        ]);
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct WeldKey {
+        pos: [i64; 3],
+        uv: [u32; 2],
+        col: [u16; 4],
+        nrm: [i16; 3],
+    }
 
     #[inline]
     fn hash_weld_key(k: &WeldKey) -> u64 {
-        let mut h = (k.0[0] as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            ^ (k.0[1] as u64)
+        let mut h = (k.pos[0] as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (k.pos[1] as u64)
                 .rotate_left(17)
                 .wrapping_mul(0xBF58_476D_1CE4_E5B9)
-            ^ (k.0[2] as u64)
+            ^ (k.pos[2] as u64)
                 .rotate_left(34)
                 .wrapping_mul(0x94D0_49BB_1331_11EB);
-        h ^= (k.1[0] as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93)
-            ^ (k.1[1] as u64)
-                .rotate_left(23)
-                .wrapping_mul(0xA076_1D64_78BD_642F)
-            ^ (k.1[2] as u64)
-                .rotate_left(41)
-                .wrapping_mul(0xE703_7ED1_A0B4_28DB);
-        h ^= ((k.2[0] as u64) | ((k.2[1] as u64) << 32)).wrapping_mul(0x8EBC_6AF0_9C88_C6E3);
-        let col64 = (k.3[0] as u64)
-            | ((k.3[1] as u64) << 16)
-            | ((k.3[2] as u64) << 32)
-            | ((k.3[3] as u64) << 48);
+        let nrm64 = (k.nrm[0] as u16 as u64)
+            | ((k.nrm[1] as u16 as u64) << 16)
+            | ((k.nrm[2] as u16 as u64) << 32);
+        h ^= nrm64.wrapping_mul(0xD6E8_FEB8_6659_FD93);
+        h ^= ((k.uv[0] as u64) | ((k.uv[1] as u64) << 32)).wrapping_mul(0x8EBC_6AF0_9C88_C6E3);
+        let col64 = (k.col[0] as u64)
+            | ((k.col[1] as u64) << 16)
+            | ((k.col[2] as u64) << 32)
+            | ((k.col[3] as u64) << 48);
         h ^= col64.wrapping_mul(0x5899_65CC_7537_4CC3);
         h ^ (h >> 32)
     }
@@ -573,8 +594,22 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
     }
 
     impl GroupBuilder {
-        fn with_face_hint(nf: usize, has_uvs: bool, has_cols: bool) -> Self {
-            let v_est = nf * 4;
+        fn with_face_hint(nf: usize, n_verts: usize, has_uvs: bool, has_cols: bool) -> Self {
+            if nf == 0 {
+                return Self {
+                    positions: Vec::new(),
+                    normals: Vec::new(),
+                    uvs: Vec::new(),
+                    colors: Vec::new(),
+                    indices: Vec::new(),
+                    bmin: [f32::INFINITY; 3],
+                    bmax: [f32::NEG_INFINITY; 3],
+                    keys: Vec::new(),
+                    slots: Vec::new(),
+                    mask: 0,
+                };
+            }
+            let v_est = nf.min(n_verts.saturating_mul(2)).max(64);
             let cap = (v_est * 2).next_power_of_two().max(64);
             Self {
                 positions: Vec::with_capacity(v_est),
@@ -589,7 +624,7 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
                 } else {
                     Vec::new()
                 },
-                indices: Vec::with_capacity(nf * 6),
+                indices: Vec::with_capacity(nf * 3),
                 bmin: [f32::INFINITY; 3],
                 bmax: [f32::NEG_INFINITY; 3],
                 keys: Vec::with_capacity(v_est),
@@ -612,20 +647,62 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
             self.slots = new_slots;
             self.mask = new_mask;
         }
+
+        #[inline]
+        fn get_or_insert(
+            &mut self,
+            key: WeldKey,
+            p: [f32; 3],
+            n: [f32; 3],
+            uv_opt: Option<[f32; 2]>,
+            col_opt: Option<[u16; 4]>,
+        ) -> u32 {
+            if (self.keys.len() + 1) * 2 > self.slots.len() {
+                self.grow_table();
+            }
+            let mut pos = (hash_weld_key(&key) as usize) & self.mask;
+            loop {
+                let entry = self.slots[pos];
+                if entry == u32::MAX {
+                    let id = self.positions.len() as u32;
+                    self.slots[pos] = id;
+                    self.keys.push(key);
+                    for (k, &coord) in p.iter().enumerate() {
+                        self.bmin[k] = self.bmin[k].min(coord);
+                        self.bmax[k] = self.bmax[k].max(coord);
+                    }
+                    self.positions.push(p);
+                    self.normals.push(n);
+                    if let Some(uv) = uv_opt {
+                        self.uvs.push(uv);
+                    }
+                    if let Some(col) = col_opt {
+                        self.colors.push(col);
+                    }
+                    return id;
+                }
+                if self.keys[entry as usize] == key {
+                    return entry;
+                }
+                pos = (pos + 1) & self.mask;
+            }
+        }
     }
 
     let mut groups: Vec<GroupBuilder> = (0..num_groups)
         .map(|gid| {
             GroupBuilder::with_face_hint(
                 group_face_counts[gid],
+                n_verts,
                 group_has_uvs[gid],
                 group_has_colors[gid],
             )
         })
         .collect();
+    // Direct vertex-index cache: `(gid << 32) | out_idx` for the first output vertex emitted per `vi`.
+    let mut first_out: Vec<u64> = vec![u64::MAX; n_verts];
 
     for (fi, f) in mesh.faces.iter().enumerate() {
-        let raw_n = mesh.face_normal(fi);
         let gid = if has_mats {
             (f.mat_id as usize).min(num_groups - 1)
         } else {
@@ -636,32 +713,63 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
         let grp = &mut groups[gid];
         let has_face_uvs = f.uvs.len() == f.verts.len();
         let has_face_colors = f.colors.len() == f.verts.len();
+        let need_triplanar = emit_group_uvs && !has_face_uvs && radial_frame.is_none();
         let cn = &corner_normals_flat[corner_offsets[fi]..corner_offsets[fi + 1]];
+        let mut raw_n_cache: Option<Vec3> = None;
 
-        for [ca, cb, cc] in mesh.triangulate_face_corners(fi) {
-            let va = mesh.verts[f.verts[ca]];
-            let vb = mesh.verts[f.verts[cb]];
-            let vc = mesh.verts[f.verts[cc]];
-            let tri_n = (vb - va).cross(vc - va).normalized();
-            let fallback_n = if tri_n.len_sq() > 1e-18 {
-                conv(tri_n)
+        let tri_buf;
+        let corner_tris: &[[usize; 3]] = if f.verts.len() == 3 {
+            &[[0, 1, 2]]
+        } else {
+            tri_buf = mesh.triangulate_face_corners(fi);
+            &tri_buf
+        };
+
+        for &[ca, cb, cc] in corner_tris {
+            let mut tri_n_cache: Option<Vec3> = None;
+            let proj_n = if need_triplanar {
+                let rn = *raw_n_cache.get_or_insert_with(|| mesh.face_normal(fi));
+                if rn.len_sq() > 1e-18 {
+                    rn
+                } else {
+                    let tn = *tri_n_cache.get_or_insert_with(|| {
+                        let va = mesh.verts[f.verts[ca]];
+                        let vb = mesh.verts[f.verts[cb]];
+                        let vc = mesh.verts[f.verts[cc]];
+                        (vb - va).cross(vc - va).normalized()
+                    });
+                    if tn.len_sq() > 1e-18 {
+                        tn
+                    } else {
+                        cn[ca]
+                    }
+                }
             } else {
-                conv(raw_n)
-            };
-            let proj_n = if raw_n.len_sq() > 1e-18 {
-                raw_n
-            } else if tri_n.len_sq() > 1e-18 {
-                tri_n
-            } else {
-                cn[ca]
+                Vec3::ZERO
             };
 
             let mut tri_idx = [0u32; 3];
             for (slot, ci) in [ca, cb, cc].into_iter().enumerate() {
                 let vi = f.verts[ci];
-                let v = mesh.verts[vi] * scale;
-                let p = conv(v);
-                let n = normalize_f32_unit(conv(cn[ci]), fallback_n, yup);
+                let p = vert_p[vi];
+                let n = try_normalize_f32_unit(conv(cn[ci])).unwrap_or_else(|| {
+                    let tn = *tri_n_cache.get_or_insert_with(|| {
+                        let va = mesh.verts[f.verts[ca]];
+                        let vb = mesh.verts[f.verts[cb]];
+                        let vc = mesh.verts[f.verts[cc]];
+                        (vb - va).cross(vc - va).normalized()
+                    });
+                    let fallback_n = if tn.len_sq() > 1e-18 {
+                        conv(tn)
+                    } else {
+                        conv(*raw_n_cache.get_or_insert_with(|| mesh.face_normal(fi)))
+                    };
+                    try_normalize_f32_unit(fallback_n).unwrap_or(if yup {
+                        [0.0, 1.0, 0.0]
+                    } else {
+                        [0.0, 0.0, 1.0]
+                    })
+                });
                 let uv_opt = if emit_group_uvs {
                     let uv = if has_face_uvs {
                         let u = f.uvs[ci];
@@ -670,6 +778,7 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
                             if u[1].is_finite() { u[1] } else { 0.0 },
                         ]
                     } else if let Some((r_orig, r_ax, e1, e2)) = radial_frame {
+                        let v = mesh.verts[vi] * scale;
                         let rel = v - r_orig;
                         let x_loc = rel.dot(e1);
                         let y_loc = rel.dot(e2);
@@ -682,7 +791,7 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
                         };
                         [r as f32, (theta + z_loc) as f32]
                     } else {
-                        triplanar_uv(v, proj_n)
+                        triplanar_uv(mesh.verts[vi] * scale, proj_n)
                     };
                     // glTF's V axis points down; Sculta's unwrap is V-up, so flip it here
                     // (without this every UV triangle arrives mirrored in Blender and other glTF tools).
@@ -719,48 +828,30 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
                     None => [0, 0],
                 };
                 let col_key = col_opt.unwrap_or([0, 0, 0, 0]);
-                let key = (
-                    [
-                        (p[0] as f64 * pos_quant).round() as i64,
-                        (p[1] as f64 * pos_quant).round() as i64,
-                        (p[2] as f64 * pos_quant).round() as i64,
+                let key = WeldKey {
+                    pos: vert_qpos[vi],
+                    uv: uv_key,
+                    col: col_key,
+                    nrm: [
+                        (n[0] as f64 * 1e4).round() as i16,
+                        (n[1] as f64 * 1e4).round() as i16,
+                        (n[2] as f64 * 1e4).round() as i16,
                     ],
-                    [
-                        (n[0] as f64 * 1e4).round() as i64,
-                        (n[1] as f64 * 1e4).round() as i64,
-                        (n[2] as f64 * 1e4).round() as i64,
-                    ],
-                    uv_key,
-                    col_key,
-                );
-                if (grp.keys.len() + 1) * 2 > grp.slots.len() {
-                    grp.grow_table();
-                }
-                let mut pos = (hash_weld_key(&key) as usize) & grp.mask;
-                let idx = loop {
-                    let entry = grp.slots[pos];
-                    if entry == u32::MAX {
-                        let id = grp.positions.len() as u32;
-                        grp.slots[pos] = id;
-                        grp.keys.push(key);
-                        for (k, &coord) in p.iter().enumerate() {
-                            grp.bmin[k] = grp.bmin[k].min(coord);
-                            grp.bmax[k] = grp.bmax[k].max(coord);
-                        }
-                        grp.positions.push(p);
-                        grp.normals.push(n);
-                        if let Some(uv) = uv_opt {
-                            grp.uvs.push(uv);
-                        }
-                        if let Some(col) = col_opt {
-                            grp.colors.push(col);
-                        }
-                        break id;
+                };
+                let packed = first_out[vi];
+                let idx = if packed != u64::MAX && (packed >> 32) as usize == gid {
+                    let cand = packed as u32;
+                    if grp.keys[cand as usize] == key {
+                        cand
+                    } else {
+                        grp.get_or_insert(key, p, n, uv_opt, col_opt)
                     }
-                    if grp.keys[entry as usize] == key {
-                        break entry;
+                } else {
+                    let id = grp.get_or_insert(key, p, n, uv_opt, col_opt);
+                    if packed == u64::MAX {
+                        first_out[vi] = ((gid as u64) << 32) | (id as u64);
                     }
-                    pos = (pos + 1) & grp.mask;
+                    id
                 };
                 tri_idx[slot] = idx;
             }
@@ -795,6 +886,101 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
         .collect()
 }
 
+#[inline]
+fn packed_prim_bin_bytes(p: &PackedGlbPrim) -> usize {
+    let idx_bytes = if p.positions.len() < u16::MAX as usize {
+        p.indices.len() * 2
+    } else {
+        p.indices.len() * 4
+    };
+    p.positions.len() * 12
+        + p.normals.len() * 12
+        + p.uvs.len() * 8
+        + p.tangents.len() * 16
+        + p.colors.len() * 8
+        + idx_bytes
+        + 8
+}
+
+#[inline]
+fn push_f32x2_le(bin: &mut Vec<u8>, v: [f32; 2]) {
+    let x = v[0].to_le_bytes();
+    let y = v[1].to_le_bytes();
+    bin.extend_from_slice(&[x[0], x[1], x[2], x[3], y[0], y[1], y[2], y[3]]);
+}
+
+#[inline]
+fn push_f32x3_le(bin: &mut Vec<u8>, v: [f32; 3]) {
+    let x = v[0].to_le_bytes();
+    let y = v[1].to_le_bytes();
+    let z = v[2].to_le_bytes();
+    bin.extend_from_slice(&[
+        x[0], x[1], x[2], x[3],
+        y[0], y[1], y[2], y[3],
+        z[0], z[1], z[2], z[3],
+    ]);
+}
+
+#[inline]
+fn push_f32x4_le(bin: &mut Vec<u8>, v: [f32; 4]) {
+    let a = v[0].to_le_bytes();
+    let b = v[1].to_le_bytes();
+    let c = v[2].to_le_bytes();
+    let d = v[3].to_le_bytes();
+    bin.extend_from_slice(&[
+        a[0], a[1], a[2], a[3],
+        b[0], b[1], b[2], b[3],
+        c[0], c[1], c[2], c[3],
+        d[0], d[1], d[2], d[3],
+    ]);
+}
+
+#[inline]
+fn push_u16x4_le(bin: &mut Vec<u8>, v: [u16; 4]) {
+    let a = v[0].to_le_bytes();
+    let b = v[1].to_le_bytes();
+    let c = v[2].to_le_bytes();
+    let d = v[3].to_le_bytes();
+    bin.extend_from_slice(&[a[0], a[1], b[0], b[1], c[0], c[1], d[0], d[1]]);
+}
+
+#[inline]
+fn push_indices_u16_le(bin: &mut Vec<u8>, indices: &[u32]) {
+    let chunks = indices.chunks_exact(4);
+    let rem = chunks.remainder();
+    for c in chunks {
+        let a = (c[0] as u16).to_le_bytes();
+        let b = (c[1] as u16).to_le_bytes();
+        let d = (c[2] as u16).to_le_bytes();
+        let e = (c[3] as u16).to_le_bytes();
+        bin.extend_from_slice(&[a[0], a[1], b[0], b[1], d[0], d[1], e[0], e[1]]);
+    }
+    for &ix in rem {
+        bin.extend_from_slice(&(ix as u16).to_le_bytes());
+    }
+}
+
+#[inline]
+fn push_indices_u32_le(bin: &mut Vec<u8>, indices: &[u32]) {
+    let chunks = indices.chunks_exact(4);
+    let rem = chunks.remainder();
+    for c in chunks {
+        let a = c[0].to_le_bytes();
+        let b = c[1].to_le_bytes();
+        let d = c[2].to_le_bytes();
+        let e = c[3].to_le_bytes();
+        bin.extend_from_slice(&[
+            a[0], a[1], a[2], a[3],
+            b[0], b[1], b[2], b[3],
+            d[0], d[1], d[2], d[3],
+            e[0], e[1], e[2], e[3],
+        ]);
+    }
+    for &ix in rem {
+        bin.extend_from_slice(&ix.to_le_bytes());
+    }
+}
+
 /// Serialize a PolyMesh to binary glTF 2.0 (.glb) bytes in memory (zero disk I/O),
 /// treating model coordinates as metres.
 pub fn write_glb_bytes(mesh: &PolyMesh, yup: bool) -> Result<Vec<u8>, String> {
@@ -823,12 +1009,7 @@ pub(crate) fn write_named_glb_bytes(
         return Err("cannot export empty mesh to GLB".into());
     }
 
-    let est_bytes: usize = prims
-        .iter()
-        .map(|p| {
-            p.positions.len() * if p.uvs.is_empty() { 24 } else { 32 } + p.indices.len() * 4 + 16
-        })
-        .sum();
+    let est_bytes: usize = prims.iter().map(packed_prim_bin_bytes).sum();
     let mut bin = Vec::with_capacity(est_bytes);
     let mut bviews_json = String::new();
     let mut accs_json = String::new();
@@ -841,27 +1022,22 @@ pub(crate) fn write_named_glb_bytes(
             bin.push(0);
         }
         let pos_off = bin.len();
-        for v in &p.positions {
-            bin.extend_from_slice(&v[0].to_le_bytes());
-            bin.extend_from_slice(&v[1].to_le_bytes());
-            bin.extend_from_slice(&v[2].to_le_bytes());
+        for &v in &p.positions {
+            push_f32x3_le(&mut bin, v);
         }
         let pos_blen = p.positions.len() * 12;
 
         let nrm_off = bin.len();
-        for n in &p.normals {
-            bin.extend_from_slice(&n[0].to_le_bytes());
-            bin.extend_from_slice(&n[1].to_le_bytes());
-            bin.extend_from_slice(&n[2].to_le_bytes());
+        for &n in &p.normals {
+            push_f32x3_le(&mut bin, n);
         }
         let nrm_blen = p.normals.len() * 12;
 
         let has_uvs = !p.uvs.is_empty();
         let uv_slice = if has_uvs {
             let uv_off = bin.len();
-            for uv in &p.uvs {
-                bin.extend_from_slice(&uv[0].to_le_bytes());
-                bin.extend_from_slice(&uv[1].to_le_bytes());
+            for &uv in &p.uvs {
+                push_f32x2_le(&mut bin, uv);
             }
             Some((uv_off, p.uvs.len() * 8))
         } else {
@@ -870,10 +1046,8 @@ pub(crate) fn write_named_glb_bytes(
 
         let tan_slice = if !p.tangents.is_empty() {
             let tan_off = bin.len();
-            for tan in &p.tangents {
-                for &ch in tan {
-                    bin.extend_from_slice(&ch.to_le_bytes());
-                }
+            for &tan in &p.tangents {
+                push_f32x4_le(&mut bin, tan);
             }
             Some((tan_off, p.tangents.len() * 16))
         } else {
@@ -882,10 +1056,8 @@ pub(crate) fn write_named_glb_bytes(
 
         let col_slice = if !p.colors.is_empty() {
             let col_off = bin.len();
-            for col in &p.colors {
-                for &ch in col {
-                    bin.extend_from_slice(&ch.to_le_bytes());
-                }
+            for &col in &p.colors {
+                push_u16x4_le(&mut bin, col);
             }
             Some((col_off, p.colors.len() * 8))
         } else {
@@ -895,14 +1067,10 @@ pub(crate) fn write_named_glb_bytes(
         let idx_off = bin.len();
         let use_u16 = p.positions.len() < u16::MAX as usize;
         let (idx_ctype, idx_blen) = if use_u16 {
-            for &ix in &p.indices {
-                bin.extend_from_slice(&(ix as u16).to_le_bytes());
-            }
+            push_indices_u16_le(&mut bin, &p.indices);
             (5123u32, p.indices.len() * 2)
         } else {
-            for &ix in &p.indices {
-                bin.extend_from_slice(&ix.to_le_bytes());
-            }
+            push_indices_u32_le(&mut bin, &p.indices);
             (5125u32, p.indices.len() * 4)
         };
         while (bin.len() & 3) != 0 {
@@ -1103,7 +1271,7 @@ pub(crate) fn write_named_glb_bytes(
     }
 
     let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
-    let mut out = Vec::with_capacity(total_len);
+    let mut out = Vec::with_capacity(total_len + 128);
     // GLB Header
     out.extend_from_slice(&0x46546C67u32.to_le_bytes()); // "glTF"
     out.extend_from_slice(&2u32.to_le_bytes()); // version 2
@@ -1235,6 +1403,7 @@ pub(crate) fn write_grouped_scene_glb(
         if packed.is_empty() {
             continue;
         }
+        bin.reserve(packed.iter().map(packed_prim_bin_bytes).sum());
 
         let mut prims: Vec<serde_json::Value> = Vec::with_capacity(packed.len());
         for p in &packed {
@@ -1242,10 +1411,8 @@ pub(crate) fn write_grouped_scene_glb(
                 bin.push(0);
             }
             let pos_off = bin.len();
-            for v in &p.positions {
-                for c in v {
-                    bin.extend_from_slice(&c.to_le_bytes());
-                }
+            for &v in &p.positions {
+                push_f32x3_le(&mut bin, v);
             }
             let pos_bv = bviews.len();
             bviews.push(serde_json::json!({"buffer":0,"byteOffset":pos_off,"byteLength":p.positions.len()*12,"target":34962}));
@@ -1253,10 +1420,8 @@ pub(crate) fn write_grouped_scene_glb(
             accessors.push(serde_json::json!({"bufferView":pos_bv,"componentType":5126,"count":p.positions.len(),"type":"VEC3","min":p.bmin,"max":p.bmax}));
 
             let nrm_off = bin.len();
-            for n in &p.normals {
-                for c in n {
-                    bin.extend_from_slice(&c.to_le_bytes());
-                }
+            for &n in &p.normals {
+                push_f32x3_le(&mut bin, n);
             }
             let nrm_bv = bviews.len();
             bviews.push(serde_json::json!({"buffer":0,"byteOffset":nrm_off,"byteLength":p.normals.len()*12,"target":34962}));
@@ -1266,10 +1431,8 @@ pub(crate) fn write_grouped_scene_glb(
             let mut attrs = serde_json::json!({"POSITION": pos_acc, "NORMAL": nrm_acc});
             if !p.uvs.is_empty() {
                 let uv_off = bin.len();
-                for uv in &p.uvs {
-                    for c in uv {
-                        bin.extend_from_slice(&c.to_le_bytes());
-                    }
+                for &uv in &p.uvs {
+                    push_f32x2_le(&mut bin, uv);
                 }
                 let uv_bv = bviews.len();
                 bviews.push(serde_json::json!({"buffer":0,"byteOffset":uv_off,"byteLength":p.uvs.len()*8,"target":34962}));
@@ -1279,10 +1442,8 @@ pub(crate) fn write_grouped_scene_glb(
             }
             if !p.tangents.is_empty() {
                 let tan_off = bin.len();
-                for tan in &p.tangents {
-                    for c in tan {
-                        bin.extend_from_slice(&c.to_le_bytes());
-                    }
+                for &tan in &p.tangents {
+                    push_f32x4_le(&mut bin, tan);
                 }
                 let tan_bv = bviews.len();
                 bviews.push(serde_json::json!({"buffer":0,"byteOffset":tan_off,"byteLength":p.tangents.len()*16,"target":34962}));
@@ -1292,10 +1453,8 @@ pub(crate) fn write_grouped_scene_glb(
             }
             if !p.colors.is_empty() {
                 let col_off = bin.len();
-                for col in &p.colors {
-                    for &c in col {
-                        bin.extend_from_slice(&c.to_le_bytes());
-                    }
+                for &col in &p.colors {
+                    push_u16x4_le(&mut bin, col);
                 }
                 let col_bv = bviews.len();
                 bviews.push(serde_json::json!({"buffer":0,"byteOffset":col_off,"byteLength":p.colors.len()*8,"target":34962}));
@@ -1307,14 +1466,10 @@ pub(crate) fn write_grouped_scene_glb(
             let ioff = bin.len();
             let use_u16 = p.positions.len() < u16::MAX as usize;
             let (ictype, iblen) = if use_u16 {
-                for &ix in &p.indices {
-                    bin.extend_from_slice(&(ix as u16).to_le_bytes());
-                }
+                push_indices_u16_le(&mut bin, &p.indices);
                 (5123u32, p.indices.len() * 2)
             } else {
-                for &ix in &p.indices {
-                    bin.extend_from_slice(&ix.to_le_bytes());
-                }
+                push_indices_u32_le(&mut bin, &p.indices);
                 (5125u32, p.indices.len() * 4)
             };
             while (bin.len() & 3) != 0 {
@@ -1599,11 +1754,20 @@ pub(crate) fn write_grouped_scene_glb(
                         while (bin.len() & 3) != 0 {
                             bin.push(0);
                         }
+                        bin.reserve(
+                            gtrs_list.len()
+                                * (12 + if any_rot { 16 } else { 0 } + if any_scale { 12 } else { 0 }),
+                        );
                         let t_off = bin.len();
                         for t in &gtrs_list {
-                            for c in t.translation {
-                                bin.extend_from_slice(&(c as f32).to_le_bytes());
-                            }
+                            push_f32x3_le(
+                                &mut bin,
+                                [
+                                    t.translation[0] as f32,
+                                    t.translation[1] as f32,
+                                    t.translation[2] as f32,
+                                ],
+                            );
                         }
                         let t_bv = bviews.len();
                         bviews.push(serde_json::json!({"buffer":0,"byteOffset":t_off,"byteLength":gtrs_list.len()*12}));
@@ -1614,9 +1778,15 @@ pub(crate) fn write_grouped_scene_glb(
                         if any_rot {
                             let r_off = bin.len();
                             for t in &gtrs_list {
-                                for c in t.rotation {
-                                    bin.extend_from_slice(&(c as f32).to_le_bytes());
-                                }
+                                push_f32x4_le(
+                                    &mut bin,
+                                    [
+                                        t.rotation[0] as f32,
+                                        t.rotation[1] as f32,
+                                        t.rotation[2] as f32,
+                                        t.rotation[3] as f32,
+                                    ],
+                                );
                             }
                             let r_bv = bviews.len();
                             bviews.push(serde_json::json!({"buffer":0,"byteOffset":r_off,"byteLength":gtrs_list.len()*16}));
@@ -1628,9 +1798,14 @@ pub(crate) fn write_grouped_scene_glb(
                         if any_scale {
                             let s_off = bin.len();
                             for t in &gtrs_list {
-                                for c in t.scale {
-                                    bin.extend_from_slice(&(c as f32).to_le_bytes());
-                                }
+                                push_f32x3_le(
+                                    &mut bin,
+                                    [
+                                        t.scale[0] as f32,
+                                        t.scale[1] as f32,
+                                        t.scale[2] as f32,
+                                    ],
+                                );
                             }
                             let s_bv = bviews.len();
                             bviews.push(serde_json::json!({"buffer":0,"byteOffset":s_off,"byteLength":gtrs_list.len()*12}));
@@ -1721,7 +1896,7 @@ pub(crate) fn write_grouped_scene_glb(
     }
 
     let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
-    let mut out = Vec::with_capacity(total_len);
+    let mut out = Vec::with_capacity(total_len + 128);
     out.extend_from_slice(&0x46546C67u32.to_le_bytes());
     out.extend_from_slice(&2u32.to_le_bytes());
     out.extend_from_slice(&(total_len as u32).to_le_bytes());
@@ -1766,18 +1941,100 @@ fn write_named_glb(
     w.flush().map_err(|e| e.to_string())
 }
 
+const DEC_DIGITS_LUT: &[u8; 200] = b"\
+    0001020304050607080910111213141516171819\
+    2021222324252627282930313233343536373839\
+    4041424344454647484950515253545556575859\
+    6061626364656667686970717273747576777879\
+    8081828384858687888990919293949596979899";
+
+#[inline]
+fn push_u64_ascii(buf: &mut Vec<u8>, mut n: u64) {
+    if n < 10 {
+        buf.push(b'0' + n as u8);
+        return;
+    }
+    let mut tmp = [0u8; 20];
+    let mut pos = 20usize;
+    while n >= 100 {
+        let d = ((n % 100) as usize) * 2;
+        n /= 100;
+        pos -= 2;
+        tmp[pos] = DEC_DIGITS_LUT[d];
+        tmp[pos + 1] = DEC_DIGITS_LUT[d + 1];
+    }
+    if n >= 10 {
+        let d = (n as usize) * 2;
+        pos -= 2;
+        tmp[pos] = DEC_DIGITS_LUT[d];
+        tmp[pos + 1] = DEC_DIGITS_LUT[d + 1];
+    } else {
+        pos -= 1;
+        tmp[pos] = b'0' + n as u8;
+    }
+    buf.extend_from_slice(&tmp[pos..]);
+}
+
+#[inline]
+fn push_usize_ascii(buf: &mut Vec<u8>, n: usize) {
+    push_u64_ascii(buf, n as u64);
+}
+
+/// Zero-allocation fixed-6 decimal float writer producing byte-identical output to `write!(buf, "{v:.6}")`.
+#[inline]
+fn push_f64_fixed6(buf: &mut Vec<u8>, v: f64) {
+    let av = v.abs();
+    if v.is_finite() && av < 1e7 {
+        let scaled = av * 1_000_000.0;
+        let frac = scaled - scaled.floor();
+        // For |v| < 1e7, scaled < 1e13 < 2^44 so 0.5 * ulp(scaled) < 1e-3;
+        // outside the tie band around 0.5, `scaled.round()` equals exact half-to-even rounding.
+        if (frac - 0.5).abs() >= 1e-3 {
+            if v.is_sign_negative() {
+                buf.push(b'-');
+            }
+            let q = scaled.round() as u64;
+            let int_part = q / 1_000_000;
+            let frac_part = (q % 1_000_000) as usize;
+            push_u64_ascii(buf, int_part);
+            let d01 = (frac_part / 10_000) * 2;
+            let rem = frac_part % 10_000;
+            let d23 = (rem / 100) * 2;
+            let d45 = (rem % 100) * 2;
+            buf.extend_from_slice(&[
+                b'.',
+                DEC_DIGITS_LUT[d01],
+                DEC_DIGITS_LUT[d01 + 1],
+                DEC_DIGITS_LUT[d23],
+                DEC_DIGITS_LUT[d23 + 1],
+                DEC_DIGITS_LUT[d45],
+                DEC_DIGITS_LUT[d45 + 1],
+            ]);
+            return;
+        }
+    }
+    let _ = write!(buf, "{v:.6}");
+}
+
 pub fn write_obj_bytes(mesh: &PolyMesh) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(mesh.verts.len() * 32 + mesh.faces.len() * 20);
-    writeln!(out, "# Exported by sculta-core 0.4").map_err(|e| e.to_string())?;
+    let mut out = Vec::with_capacity(mesh.verts.len() * 34 + mesh.faces.len() * 24 + 32);
+    out.extend_from_slice(b"# Exported by sculta-core 0.4\n");
     for v in &mesh.verts {
-        writeln!(out, "v {:.6} {:.6} {:.6}", v.x, v.y, v.z).map_err(|e| e.to_string())?;
+        out.extend_from_slice(b"v ");
+        push_f64_fixed6(&mut out, v.x);
+        out.push(b' ');
+        push_f64_fixed6(&mut out, v.y);
+        out.push(b' ');
+        push_f64_fixed6(&mut out, v.z);
+        out.push(b'\n');
     }
     for face in &mesh.faces {
-        write!(out, "f").map_err(|e| e.to_string())?;
+        out.push(b'f');
         for &vi in &face.verts {
-            write!(out, " {}", vi + 1).map_err(|e| e.to_string())?;
+            out.push(b' ');
+            push_usize_ascii(&mut out, vi + 1);
         }
-        writeln!(out).map_err(|e| e.to_string())?;
+        out.push(b'\n');
     }
     Ok(out)
 }
@@ -1792,9 +2049,8 @@ pub fn write_scene_obj_bytes(parts: &[(&str, &PolyMesh)]) -> Result<Vec<u8>, Str
     if total_v == 0 || total_f == 0 {
         return Err("scene had no non-empty meshes to export".into());
     }
-    let mut out = Vec::with_capacity(total_v * 32 + total_f * 20 + parts.len() * 24);
-    writeln!(out, "# Exported by sculta-core 0.4 (multi-object scene)")
-        .map_err(|e| e.to_string())?;
+    let mut out = Vec::with_capacity(total_v * 34 + total_f * 24 + parts.len() * 24 + 64);
+    out.extend_from_slice(b"# Exported by sculta-core 0.4 (multi-object scene)\n");
     let mut v_offset = 0usize;
     for &(name, mesh) in parts {
         if mesh.verts.is_empty() || mesh.faces.is_empty() {
@@ -1804,25 +2060,29 @@ pub fn write_scene_obj_bytes(parts: &[(&str, &PolyMesh)]) -> Result<Vec<u8>, Str
             .chars()
             .map(|c| if c.is_whitespace() { '_' } else { c })
             .collect();
-        writeln!(
-            out,
-            "o {}",
-            if clean_name.is_empty() {
-                "part"
-            } else {
-                &clean_name
-            }
-        )
-        .map_err(|e| e.to_string())?;
+        out.extend_from_slice(b"o ");
+        if clean_name.is_empty() {
+            out.extend_from_slice(b"part");
+        } else {
+            out.extend_from_slice(clean_name.as_bytes());
+        }
+        out.push(b'\n');
         for v in &mesh.verts {
-            writeln!(out, "v {:.6} {:.6} {:.6}", v.x, v.y, v.z).map_err(|e| e.to_string())?;
+            out.extend_from_slice(b"v ");
+            push_f64_fixed6(&mut out, v.x);
+            out.push(b' ');
+            push_f64_fixed6(&mut out, v.y);
+            out.push(b' ');
+            push_f64_fixed6(&mut out, v.z);
+            out.push(b'\n');
         }
         for face in &mesh.faces {
-            write!(out, "f").map_err(|e| e.to_string())?;
+            out.push(b'f');
             for &vi in &face.verts {
-                write!(out, " {}", v_offset + vi + 1).map_err(|e| e.to_string())?;
+                out.push(b' ');
+                push_usize_ascii(&mut out, v_offset + vi + 1);
             }
-            writeln!(out).map_err(|e| e.to_string())?;
+            out.push(b'\n');
         }
         v_offset += mesh.verts.len();
     }
@@ -1837,6 +2097,39 @@ pub fn write_obj(mesh: &PolyMesh, path: &Path) -> Result<(), String> {
     w.flush().map_err(|e| e.to_string())
 }
 
+#[inline]
+fn push_stl_tri(out: &mut Vec<u8>, verts: &[Vec3], tri: [usize; 3]) {
+    // A nonplanar polygon can have different normals for each facet.
+    // Use the actual stored positions, doing the cross product in f64.
+    let v0 = verts[tri[0]].to_f32_array();
+    let v1 = verts[tri[1]].to_f32_array();
+    let v2 = verts[tri[2]].to_f32_array();
+    let a = Vec3::new(f64::from(v0[0]), f64::from(v0[1]), f64::from(v0[2]));
+    let b = Vec3::new(f64::from(v1[0]), f64::from(v1[1]), f64::from(v1[2]));
+    let c = Vec3::new(f64::from(v2[0]), f64::from(v2[1]), f64::from(v2[2]));
+    let cross = (b - a).cross(c - a);
+    let len = cross.len();
+    let normal = if len > 0.0 {
+        (cross / len).to_f32_array()
+    } else {
+        [0.0f32; 3]
+    };
+    let mut rec = [0u8; 50];
+    rec[0..4].copy_from_slice(&normal[0].to_le_bytes());
+    rec[4..8].copy_from_slice(&normal[1].to_le_bytes());
+    rec[8..12].copy_from_slice(&normal[2].to_le_bytes());
+    rec[12..16].copy_from_slice(&v0[0].to_le_bytes());
+    rec[16..20].copy_from_slice(&v0[1].to_le_bytes());
+    rec[20..24].copy_from_slice(&v0[2].to_le_bytes());
+    rec[24..28].copy_from_slice(&v1[0].to_le_bytes());
+    rec[28..32].copy_from_slice(&v1[1].to_le_bytes());
+    rec[32..36].copy_from_slice(&v1[2].to_le_bytes());
+    rec[36..40].copy_from_slice(&v2[0].to_le_bytes());
+    rec[40..44].copy_from_slice(&v2[1].to_le_bytes());
+    rec[44..48].copy_from_slice(&v2[2].to_le_bytes());
+    out.extend_from_slice(&rec);
+}
+
 pub fn write_stl_binary_bytes(mesh: &PolyMesh) -> Result<Vec<u8>, String> {
     // Reserve the polygon triangulation bound. Degenerate faces may emit fewer facets.
     let max_tris: usize = mesh.faces.iter().map(|f| f.verts.len().saturating_sub(2)).sum();
@@ -1846,21 +2139,13 @@ pub fn write_stl_binary_bytes(mesh: &PolyMesh) -> Result<Vec<u8>, String> {
     out.resize(84, 0);
     let msg = b"sculta-core 0.4 binary STL";
     out[..msg.len()].copy_from_slice(msg);
-    for fi in 0..mesh.faces.len() {
-        for tri in mesh.triangulate_face(fi) {
-            // A nonplanar polygon can have different normals for each facet.
-            // Use the actual stored positions, doing the cross product in f64.
-            let vertices = tri.map(|i| mesh.verts[i].to_f32_array());
-            let [a, b, c] = vertices.map(|v| Vec3::from_array(v.map(f64::from)));
-            let cross = (b - a).cross(c - a);
-            let len = cross.len();
-            let normal = if len > 0.0 { cross / len } else { Vec3::ZERO };
-            for v in [normal.to_f32_array(), vertices[0], vertices[1], vertices[2]] {
-                for x in v {
-                    out.extend_from_slice(&x.to_le_bytes());
-                }
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        if f.verts.len() == 3 {
+            push_stl_tri(&mut out, &mesh.verts, [f.verts[0], f.verts[1], f.verts[2]]);
+        } else {
+            for tri in mesh.triangulate_face(fi) {
+                push_stl_tri(&mut out, &mesh.verts, tri);
             }
-            out.extend_from_slice(&0u16.to_le_bytes());
         }
     }
     let count = u32::try_from((out.len() - 84) / 50).map_err(|_| "too many STL triangles")?;
@@ -1897,7 +2182,7 @@ fn xml_escape_attr(s: &str) -> String {
     out
 }
 
-fn package_3mf_zip(model: &str) -> Vec<u8> {
+fn package_3mf_zip(model: &[u8]) -> Vec<u8> {
     let content_types = concat!(
         r#"<?xml version="1.0" encoding="UTF-8"?>"#,
         r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
@@ -1914,7 +2199,7 @@ fn package_3mf_zip(model: &str) -> Vec<u8> {
     let files: [(&str, &[u8]); 3] = [
         ("[Content_Types].xml", content_types.as_bytes()),
         ("_rels/.rels", rels.as_bytes()),
-        ("3D/3dmodel.model", model.as_bytes()),
+        ("3D/3dmodel.model", model),
     ];
 
     let mut zip = Vec::with_capacity(model.len() + 1024);
@@ -1971,6 +2256,41 @@ fn package_3mf_zip(model: &str) -> Vec<u8> {
     zip
 }
 
+#[inline]
+fn push_3mf_mesh_xml(model: &mut Vec<u8>, mesh: &PolyMesh) {
+    for v in &mesh.verts {
+        model.extend_from_slice(br#"<vertex x=""#);
+        push_f64_fixed6(model, v.x);
+        model.extend_from_slice(br#"" y=""#);
+        push_f64_fixed6(model, v.y);
+        model.extend_from_slice(br#"" z=""#);
+        push_f64_fixed6(model, v.z);
+        model.extend_from_slice(br#""/>"#);
+    }
+    model.extend_from_slice(b"</vertices><triangles>");
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        if f.verts.len() == 3 {
+            model.extend_from_slice(br#"<triangle v1=""#);
+            push_usize_ascii(model, f.verts[0]);
+            model.extend_from_slice(br#"" v2=""#);
+            push_usize_ascii(model, f.verts[1]);
+            model.extend_from_slice(br#"" v3=""#);
+            push_usize_ascii(model, f.verts[2]);
+            model.extend_from_slice(br#""/>"#);
+        } else {
+            for [a, b, c] in mesh.triangulate_face(fi) {
+                model.extend_from_slice(br#"<triangle v1=""#);
+                push_usize_ascii(model, a);
+                model.extend_from_slice(br#"" v2=""#);
+                push_usize_ascii(model, b);
+                model.extend_from_slice(br#"" v3=""#);
+                push_usize_ascii(model, c);
+                model.extend_from_slice(br#""/>"#);
+            }
+        }
+    }
+}
+
 /// Export a PolyMesh to 3MF bytes (3D Manufacturing Format: pure-Rust OPC ZIP + XML, zero crates).
 /// Vertices are written in model units and `model/@unit` declares `unit`, so slicers and CAD
 /// tools interpret the coordinates at the right physical size.
@@ -1978,25 +2298,15 @@ pub fn write_3mf_bytes_with_unit(mesh: &PolyMesh, unit: Unit) -> Result<Vec<u8>,
     if mesh.faces.is_empty() || mesh.verts.is_empty() {
         return Err("cannot export empty mesh to 3MF".into());
     }
-    let mut model = String::with_capacity(mesh.verts.len() * 48 + mesh.faces.len() * 40 + 512);
-    model.push_str(&format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?><model unit="{}" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources><object id="1" type="model"><mesh><vertices>"#,
-        unit.threemf_name()
-    ));
-    for v in &mesh.verts {
-        model.push_str(&format!(
-            r#"<vertex x="{:.6}" y="{:.6}" z="{:.6}"/>"#,
-            v.x, v.y, v.z
-        ));
-    }
-    model.push_str("</vertices><triangles>");
-    for fi in 0..mesh.faces.len() {
-        for [a, b, c] in mesh.triangulate_face(fi) {
-            model.push_str(&format!(r#"<triangle v1="{a}" v2="{b}" v3="{c}"/>"#));
-        }
-    }
-    model.push_str(
-        r#"</triangles></mesh></object></resources><build><item objectid="1"/></build></model>"#,
+    let mut model = Vec::with_capacity(mesh.verts.len() * 54 + mesh.faces.len() * 46 + 1024);
+    model.extend_from_slice(br#"<?xml version="1.0" encoding="UTF-8"?><model unit=""#);
+    model.extend_from_slice(unit.threemf_name().as_bytes());
+    model.extend_from_slice(
+        br#"" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources><object id="1" type="model"><mesh><vertices>"#,
+    );
+    push_3mf_mesh_xml(&mut model, mesh);
+    model.extend_from_slice(
+        br#"</triangles></mesh></object></resources><build><item objectid="1"/></build></model>"#,
     );
     Ok(package_3mf_zip(&model))
 }
@@ -2016,38 +2326,32 @@ pub fn write_scene_3mf_bytes_with_unit(
     }
     let est_v: usize = non_empty.iter().map(|(_, m)| m.verts.len()).sum();
     let est_f: usize = non_empty.iter().map(|(_, m)| m.faces.len()).sum();
-    let mut model = String::with_capacity(est_v * 48 + est_f * 40 + 512 + non_empty.len() * 128);
-    model.push_str(&format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?><model unit="{}" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources>"#,
-        unit.threemf_name()
-    ));
+    let mut model =
+        Vec::with_capacity(est_v * 54 + est_f * 46 + 1024 + non_empty.len() * 128);
+    model.extend_from_slice(br#"<?xml version="1.0" encoding="UTF-8"?><model unit=""#);
+    model.extend_from_slice(unit.threemf_name().as_bytes());
+    model.extend_from_slice(
+        br#"" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources>"#,
+    );
     let mut ids: Vec<usize> = Vec::with_capacity(non_empty.len());
     for (idx, &(name, mesh)) in non_empty.iter().enumerate() {
         let oid = idx + 1;
         ids.push(oid);
-        model.push_str(&format!(
-            r#"<object id="{oid}" name="{}" type="model"><mesh><vertices>"#,
-            xml_escape_attr(name)
-        ));
-        for v in &mesh.verts {
-            model.push_str(&format!(
-                r#"<vertex x="{:.6}" y="{:.6}" z="{:.6}"/>"#,
-                v.x, v.y, v.z
-            ));
-        }
-        model.push_str("</vertices><triangles>");
-        for fi in 0..mesh.faces.len() {
-            for [a, b, c] in mesh.triangulate_face(fi) {
-                model.push_str(&format!(r#"<triangle v1="{a}" v2="{b}" v3="{c}"/>"#));
-            }
-        }
-        model.push_str("</triangles></mesh></object>");
+        model.extend_from_slice(br#"<object id=""#);
+        push_usize_ascii(&mut model, oid);
+        model.extend_from_slice(br#"" name=""#);
+        model.extend_from_slice(xml_escape_attr(name).as_bytes());
+        model.extend_from_slice(br#"" type="model"><mesh><vertices>"#);
+        push_3mf_mesh_xml(&mut model, mesh);
+        model.extend_from_slice(b"</triangles></mesh></object>");
     }
-    model.push_str("</resources><build>");
+    model.extend_from_slice(b"</resources><build>");
     for oid in ids {
-        model.push_str(&format!(r#"<item objectid="{oid}"/>"#));
+        model.extend_from_slice(br#"<item objectid=""#);
+        push_usize_ascii(&mut model, oid);
+        model.extend_from_slice(br#""/>"#);
     }
-    model.push_str("</build></model>");
+    model.extend_from_slice(b"</build></model>");
     Ok(package_3mf_zip(&model))
 }
 
@@ -2065,14 +2369,55 @@ pub fn write_3mf_with_unit(mesh: &PolyMesh, path: &Path, unit: Unit) -> Result<(
     w.flush().map_err(|e| e.to_string())
 }
 
+const fn make_crc32_tables() -> [[u32; 256]; 8] {
+    let mut t = [[0u32; 256]; 8];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if (c & 1) != 0 {
+                (c >> 1) ^ 0xEDB8_8320
+            } else {
+                c >> 1
+            };
+            k += 1;
+        }
+        t[0][i] = c;
+        i += 1;
+    }
+    let mut s = 1usize;
+    while s < 8 {
+        let mut j = 0usize;
+        while j < 256 {
+            let prev = t[s - 1][j];
+            t[s][j] = (prev >> 8) ^ t[0][(prev & 0xFF) as usize];
+            j += 1;
+        }
+        s += 1;
+    }
+    t
+}
+
+const CRC32_TABLES: [[u32; 256]; 8] = make_crc32_tables();
+
 fn zip_crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
+    let chunks = data.chunks_exact(8);
+    let rem = chunks.remainder();
+    for chunk in chunks {
+        let lo = crc ^ u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        crc = CRC32_TABLES[7][(lo & 0xFF) as usize]
+            ^ CRC32_TABLES[6][((lo >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLES[5][((lo >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLES[4][(lo >> 24) as usize]
+            ^ CRC32_TABLES[3][chunk[4] as usize]
+            ^ CRC32_TABLES[2][chunk[5] as usize]
+            ^ CRC32_TABLES[1][chunk[6] as usize]
+            ^ CRC32_TABLES[0][chunk[7] as usize];
+    }
+    for &b in rem {
+        crc = (crc >> 8) ^ CRC32_TABLES[0][((crc ^ u32::from(b)) & 0xFF) as usize];
     }
     !crc
 }
@@ -3093,5 +3438,111 @@ pub(crate) fn export_mesh_with_name(
         #[cfg(not(target_arch = "wasm32"))]
         "blend" => write_named_blend_with_unit(mesh, path, unit, name),
         _ => Err(unsupported_export_extension("export", &ext, MESH_FILE_FORMATS)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{push_f64_fixed6, push_usize_ascii, zip_crc32};
+
+    fn crc32_bit_reference(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    #[test]
+    fn slice_by_8_crc32_matches_ieee_and_bit_reference() {
+        assert_eq!(zip_crc32(b""), 0x0000_0000);
+        assert_eq!(zip_crc32(b"123456789"), 0xCBF4_3926);
+        let mut buf = Vec::with_capacity(1024);
+        let mut state = 0x1234_5678u32;
+        for len in 0..=64 {
+            assert_eq!(zip_crc32(&buf[..len]), crc32_bit_reference(&buf[..len]));
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            buf.push((state >> 24) as u8);
+        }
+        while buf.len() < 1024 {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            buf.push((state >> 24) as u8);
+        }
+        assert_eq!(zip_crc32(&buf), crc32_bit_reference(&buf));
+    }
+
+    #[test]
+    fn push_usize_ascii_matches_display() {
+        let mut buf = Vec::new();
+        for n in (0..=1050usize)
+            .chain([9999, 10_000, 99_999, 100_000, 1_234_567_890, usize::MAX])
+        {
+            buf.clear();
+            push_usize_ascii(&mut buf, n);
+            assert_eq!(buf, format!("{n}").as_bytes());
+        }
+    }
+
+    #[test]
+    fn push_f64_fixed6_matches_std_fmt() {
+        let samples: &[f64] = &[
+            0.0,
+            -0.0,
+            1e-12,
+            -1e-12,
+            0.0000004,
+            -0.0000004,
+            0.0000005,
+            -0.0000005,
+            0.0000015,
+            -0.0000015,
+            0.0000025,
+            0.5,
+            -0.5,
+            0.125,
+            0.1,
+            -0.1,
+            0.9999994,
+            0.9999995,
+            0.9999999,
+            -0.9999999,
+            1.2345625,
+            1.2345635,
+            123456.789012,
+            -123456.789012,
+            9_999_999.999999,
+            -9_999_999.999999,
+            1e7,
+            -1e7,
+            1e12,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        let mut buf = Vec::new();
+        for &v in samples {
+            buf.clear();
+            push_f64_fixed6(&mut buf, v);
+            assert_eq!(
+                std::str::from_utf8(&buf).expect("ascii"),
+                format!("{v:.6}"),
+                "mismatch for {v:?}"
+            );
+        }
+        // Sweep across fractional ties and typical CAD coordinates.
+        for i in -5000i32..=5000 {
+            let v = f64::from(i) * 0.00000025 + f64::from(i % 17) * 0.314159265;
+            buf.clear();
+            push_f64_fixed6(&mut buf, v);
+            assert_eq!(
+                std::str::from_utf8(&buf).expect("ascii"),
+                format!("{v:.6}"),
+                "mismatch for {v:?}"
+            );
+        }
     }
 }

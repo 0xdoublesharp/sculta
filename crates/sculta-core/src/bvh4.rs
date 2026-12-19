@@ -8,20 +8,28 @@
 
 use crate::math::{Aabb, Vec3};
 use crate::simd::{F32x4, Mask32x4};
-use smallvec::SmallVec;
 
-/// Sentinel child index marking an unused lane in [`BvhNode4`].
+/// Sentinel packed descriptor marking an unused lane in [`BvhNode4`].
 pub const EMPTY_CHILD: u32 = u32::MAX;
+
+/// Low 3 bits of `child_count` encode leaf primitive count `1..=4` (`0` = internal child node).
+const COUNT_BITS: u32 = 3;
+const COUNT_MASK: u32 = (1 << COUNT_BITS) - 1;
+const MAX_PACKED_INDEX: usize = (1 << (32 - COUNT_BITS)) - 1;
 
 /// Maximum leaf size stored inline in a parent [`BvhNode4`] lane.
 const MAX_LEAF_SIZE: usize = 4;
+
+/// Threshold above which [`Bvh4::build`] parallelizes the 4 depth-1 subtrees on native targets.
+#[cfg(not(target_arch = "wasm32"))]
+const PARALLEL_BUILD_THRESHOLD: usize = 16_384;
 
 /// Safe coordinate magnitude for `f32` squared-distance and slab arithmetic (`(2e18)^2 * 3 < f32::MAX`).
 const F32_DIST_SAFE_LIMIT: f64 = 1.0e18;
 
 /// 128-byte (2-cache-line) 4-wide Structure-of-Arrays BVH node.
 #[repr(C, align(64))]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BvhNode4 {
     pub min_x: [f32; 4],
     pub max_x: [f32; 4],
@@ -29,12 +37,13 @@ pub struct BvhNode4 {
     pub max_y: [f32; 4],
     pub min_z: [f32; 4],
     pub max_z: [f32; 4],
-    /// For lane `k`:
-    /// - `count[k] > 0`: leaf slice `indices[child[k] .. child[k] + count[k]]`.
-    /// - `count[k] == 0 && child[k] != EMPTY_CHILD`: internal child node `nodes[child[k]]`.
-    /// - `count[k] == 0 && child[k] == EMPTY_CHILD`: empty lane.
-    pub child: [u32; 4],
-    pub count: [u32; 4],
+    /// Packed `(child_index << 3) | count` descriptor per lane:
+    /// - `EMPTY_CHILD` (`u32::MAX`): empty lane.
+    /// - `(p & 7) > 0`: leaf slice `indices[(p >> 3) .. (p >> 3) + (p & 7)]`.
+    /// - `(p & 7) == 0`: internal child node `nodes[p >> 3]`.
+    pub child_count: [u32; 4],
+    /// Maximum primitive index stored in lane `k`'s leaf or subtree (`0` for empty lanes).
+    pub max_idx: [u32; 4],
 }
 
 const _: () = assert!(std::mem::size_of::<BvhNode4>() == 128);
@@ -47,9 +56,54 @@ impl BvhNode4 {
         max_y: [f32::NEG_INFINITY; 4],
         min_z: [f32::INFINITY; 4],
         max_z: [f32::NEG_INFINITY; 4],
-        child: [EMPTY_CHILD; 4],
-        count: [0; 4],
+        child_count: [EMPTY_CHILD; 4],
+        max_idx: [0; 4],
     };
+
+    #[inline]
+    const fn pack_internal(node_idx: u32) -> u32 {
+        debug_assert!((node_idx as usize) <= MAX_PACKED_INDEX);
+        node_idx << COUNT_BITS
+    }
+
+    #[inline]
+    const fn pack_leaf(start: u32, count: u32) -> u32 {
+        debug_assert!(
+            (start as usize) <= MAX_PACKED_INDEX && count >= 1 && count <= MAX_LEAF_SIZE as u32
+        );
+        (start << COUNT_BITS) | count
+    }
+
+    #[inline]
+    pub const fn is_empty_lane(&self, lane: usize) -> bool {
+        self.child_count[lane] == EMPTY_CHILD
+    }
+
+    #[inline]
+    pub const fn is_leaf_lane(&self, lane: usize) -> bool {
+        let p = self.child_count[lane];
+        p != EMPTY_CHILD && (p & COUNT_MASK) != 0
+    }
+
+    #[inline]
+    pub const fn lane_child(&self, lane: usize) -> u32 {
+        let p = self.child_count[lane];
+        if p == EMPTY_CHILD {
+            EMPTY_CHILD
+        } else {
+            p >> COUNT_BITS
+        }
+    }
+
+    #[inline]
+    pub const fn lane_count(&self, lane: usize) -> u32 {
+        let p = self.child_count[lane];
+        if p == EMPTY_CHILD {
+            0
+        } else {
+            p & COUNT_MASK
+        }
+    }
 
     #[inline]
     fn set_bounds(&mut self, lane: usize, bb: &Aabb) {
@@ -62,50 +116,40 @@ impl BvhNode4 {
     }
 }
 
-#[inline]
-fn next_up_f32(f: f32) -> f32 {
-    if f.is_nan() || f == f32::INFINITY {
-        return f;
-    }
-    if f == f32::NEG_INFINITY {
-        return f32::MIN;
-    }
-    if f == 0.0 {
-        return f32::from_bits(1);
-    }
-    let bits = f.to_bits();
-    if f > 0.0 {
-        f32::from_bits(bits + 1)
-    } else {
-        f32::from_bits(bits - 1)
-    }
-}
-
-#[inline]
-fn next_down_f32(f: f32) -> f32 {
-    -next_up_f32(-f)
-}
-
 /// Outward-round `v` toward `-infinity` in `f32`: `(f64_to_f32_down(v) as f64) <= v` for all finite `v`.
+///
+/// Branchless IEEE-754 bit adjustment: `v as f32` preserves the sign bit (so `f == +0.0` can never
+/// satisfy `(f as f64) > v`, while `f == -0.0` with `v < 0` adjusts to `-f32::MIN_POSITIVE_SUBNORMAL`
+/// and `+inf` with finite `v` adjusts to `f32::MAX`).
 #[inline]
 pub fn f64_to_f32_down(v: f64) -> f32 {
     let f = v as f32;
-    if (f as f64) > v {
-        next_down_f32(f)
+    let bits = f.to_bits();
+    let dec = u32::from((f as f64) > v);
+    let adj = if (bits as i32) >= 0 {
+        bits.wrapping_sub(dec)
     } else {
-        f
-    }
+        bits.wrapping_add(dec)
+    };
+    f32::from_bits(adj)
 }
 
 /// Outward-round `v` toward `+infinity` in `f32`: `(f64_to_f32_up(v) as f64) >= v` for all finite `v`.
+///
+/// Branchless IEEE-754 bit adjustment: `v as f32` preserves the sign bit (so `f == -0.0` can never
+/// satisfy `(f as f64) < v`, while `f == +0.0` with `v > 0` adjusts to `+f32::MIN_POSITIVE_SUBNORMAL`
+/// and `-inf` with finite `v` adjusts to `f32::MIN`).
 #[inline]
 pub fn f64_to_f32_up(v: f64) -> f32 {
     let f = v as f32;
-    if (f as f64) < v {
-        next_up_f32(f)
+    let bits = f.to_bits();
+    let inc = u32::from((f as f64) < v);
+    let adj = if (bits as i32) >= 0 {
+        bits.wrapping_add(inc)
     } else {
-        f
-    }
+        bits.wrapping_sub(inc)
+    };
+    f32::from_bits(adj)
 }
 
 #[inline]
@@ -120,12 +164,67 @@ fn aabb_fits_f32(bb: &Aabb) -> bool {
     bb.is_valid() && coords_fit_f32(bb.min) && coords_fit_f32(bb.max)
 }
 
+/// Fixed 64-entry LIFO traversal stack with a cold heap spill guard for pathological depths.
+struct TraversalStack<T: Copy> {
+    buf: [T; 64],
+    sp: usize,
+    overflow: Vec<T>,
+}
+
+impl<T: Copy + Default> TraversalStack<T> {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            buf: [T::default(); 64],
+            sp: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, val: T) {
+        if self.sp < 64 {
+            self.buf[self.sp] = val;
+            self.sp += 1;
+        } else {
+            self.push_overflow(val);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_overflow(&mut self, val: T) {
+        self.overflow.push(val);
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<T> {
+        if !self.overflow.is_empty() {
+            return self.overflow.pop();
+        }
+        if self.sp == 0 {
+            return None;
+        }
+        self.sp -= 1;
+        Some(self.buf[self.sp])
+    }
+}
+
+/// Contiguous 32-byte build entry `(center_key, prim_idx)` eliminating indirect center lookups
+/// during recursive median partitioning.
+#[derive(Clone, Copy)]
+struct BuildEntry {
+    center: Vec3,
+    idx: u32,
+}
+
 /// Flat 4-wide SoA Bounding Volume Hierarchy over indexed primitives.
 #[derive(Clone, Debug)]
 pub struct Bvh4 {
     pub nodes: Vec<BvhNode4>,
     pub indices: Vec<u32>,
     pub root_aabb: Aabb,
+    root_max_idx: u32,
     f32_dist_safe: bool,
 }
 
@@ -136,6 +235,7 @@ impl Bvh4 {
             nodes: Vec::new(),
             indices: Vec::new(),
             root_aabb: Aabb::empty(),
+            root_max_idx: 0,
             f32_dist_safe: true,
         }
     }
@@ -158,127 +258,215 @@ impl Bvh4 {
     /// (which may be any positive scalar multiple of the centroid, e.g. `v0 + v1 + v2` or `min + max`).
     pub fn build(
         len: usize,
-        aabb_of: impl Fn(usize) -> Aabb,
+        aabb_of: impl Fn(usize) -> Aabb + Sync,
         center_key_of: impl Fn(usize) -> Vec3,
     ) -> Self {
         if len == 0 {
             return Self::empty();
         }
-        let mut indices: Vec<u32> = (0..len as u32).collect();
-        let mut nodes: Vec<BvhNode4> = Vec::with_capacity(len / 8 + 2);
-        let (_, root_aabb) =
-            Self::build_rec(&mut nodes, &mut indices, 0, len, &aabb_of, &center_key_of);
+        assert!(
+            len <= MAX_PACKED_INDEX,
+            "Bvh4 primitive count {len} exceeds 29-bit packed index limit {MAX_PACKED_INDEX}"
+        );
+        // Pack each primitive's center key alongside its index into a contiguous 32-byte entry so
+        // `select_nth_unstable_by` scans sequentially with zero indirect center-table lookups.
+        let mut entries: Vec<BuildEntry> = (0..len)
+            .map(|i| BuildEntry {
+                center: center_key_of(i),
+                idx: i as u32,
+            })
+            .collect();
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let (nodes, root_aabb, root_max_idx) = if len >= PARALLEL_BUILD_THRESHOLD {
+            Self::build_parallel_depth1(&mut entries, &aabb_of)
+        } else {
+            let mut nodes: Vec<BvhNode4> = Vec::with_capacity(len / 8 + 2);
+            let (_, root_aabb, root_max_idx) =
+                Self::build_rec(&mut nodes, &mut entries, 0, &aabb_of);
+            (nodes, root_aabb, root_max_idx)
+        };
+        #[cfg(target_arch = "wasm32")]
+        let (nodes, root_aabb, root_max_idx) = {
+            let mut nodes: Vec<BvhNode4> = Vec::with_capacity(len / 8 + 2);
+            let (_, root_aabb, root_max_idx) =
+                Self::build_rec(&mut nodes, &mut entries, 0, &aabb_of);
+            (nodes, root_aabb, root_max_idx)
+        };
+
+        let indices: Vec<u32> = entries.iter().map(|e| e.idx).collect();
         let f32_dist_safe = aabb_fits_f32(&root_aabb);
         Self {
             nodes,
             indices,
             root_aabb,
+            root_max_idx,
             f32_dist_safe,
         }
     }
 
-    fn partition_2way(
-        indices: &mut [u32],
-        start: usize,
-        end: usize,
-        center_key_of: &impl Fn(usize) -> Vec3,
-    ) -> usize {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn build_parallel_depth1(
+        entries: &mut [BuildEntry],
+        aabb_of: &(impl Fn(usize) -> Aabb + Sync),
+    ) -> (Vec<BvhNode4>, Aabb, u32) {
+        let mid = Self::partition_2way(entries);
+        let (left, right) = entries.split_at_mut(mid);
+        let lm = Self::partition_2way(left);
+        let (s0, s1) = left.split_at_mut(lm);
+        let rm = Self::partition_2way(right);
+        let (s2, s3) = right.split_at_mut(rm);
+
+        let build_sub = |slice: &mut [BuildEntry], base_offset: usize| {
+            let mut sub_nodes = Vec::with_capacity(slice.len() / 8 + 2);
+            let (_, bb, max_i) = Self::build_rec(&mut sub_nodes, slice, base_offset, aabb_of);
+            (sub_nodes, bb, max_i)
+        };
+
+        let (r0, r1, r2, r3) = std::thread::scope(|scope| {
+            let h1 = scope.spawn(|| build_sub(s1, lm));
+            let h2 = scope.spawn(|| build_sub(s2, mid));
+            let h3 = scope.spawn(|| build_sub(s3, mid + rm));
+            let r0 = build_sub(s0, 0);
+            let r1 = h1.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
+            let r2 = h2.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
+            let r3 = h3.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
+            (r0, r1, r2, r3)
+        });
+
+        let total_nodes = 1 + r0.0.len() + r1.0.len() + r2.0.len() + r3.0.len();
+        let mut nodes = Vec::with_capacity(total_nodes);
+        nodes.push(BvhNode4::EMPTY);
+        let mut root = BvhNode4::EMPTY;
+        let mut root_aabb = Aabb::empty();
+        let mut root_max = 0u32;
+
+        for (lane, (mut sub_nodes, bb, max_i)) in [r0, r1, r2, r3].into_iter().enumerate() {
+            let offset = nodes.len() as u32;
+            root.child_count[lane] = BvhNode4::pack_internal(offset);
+            root.max_idx[lane] = max_i;
+            root.set_bounds(lane, &bb);
+            root_aabb.min = root_aabb.min.min(bb.min);
+            root_aabb.max = root_aabb.max.max(bb.max);
+            root_max = root_max.max(max_i);
+            for n in &mut sub_nodes {
+                for cc in &mut n.child_count {
+                    if *cc != EMPTY_CHILD && (*cc & COUNT_MASK) == 0 {
+                        let relocated = (*cc >> COUNT_BITS) + offset;
+                        *cc = BvhNode4::pack_internal(relocated);
+                    }
+                }
+            }
+            nodes.extend_from_slice(&sub_nodes);
+        }
+        nodes[0] = root;
+        (nodes, root_aabb, root_max)
+    }
+
+    fn partition_2way(entries: &mut [BuildEntry]) -> usize {
         let mut cmin = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
         let mut cmax = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-        for &idx in &indices[start..end] {
-            let c = center_key_of(idx as usize);
-            cmin = cmin.min(c);
-            cmax = cmax.max(c);
+        for e in entries.iter() {
+            cmin = cmin.min(e.center);
+            cmax = cmax.max(e.center);
         }
         let ext = cmax - cmin;
-        let axis = if ext.x >= ext.y && ext.x >= ext.z {
-            0
+        let mid = entries.len() / 2;
+        if ext.x >= ext.y && ext.x >= ext.z {
+            entries.select_nth_unstable_by(mid, |a, b| {
+                a.center.x.total_cmp(&b.center.x).then_with(|| a.idx.cmp(&b.idx))
+            });
         } else if ext.y >= ext.z {
-            1
+            entries.select_nth_unstable_by(mid, |a, b| {
+                a.center.y.total_cmp(&b.center.y).then_with(|| a.idx.cmp(&b.idx))
+            });
         } else {
-            2
-        };
-        let mid = start + (end - start) / 2;
-        indices[start..end].select_nth_unstable_by(mid - start, |&a, &b| {
-            let ca = center_key_of(a as usize);
-            let cb = center_key_of(b as usize);
-            let (va, vb) = match axis {
-                0 => (ca.x, cb.x),
-                1 => (ca.y, cb.y),
-                _ => (ca.z, cb.z),
-            };
-            va.total_cmp(&vb).then_with(|| a.cmp(&b))
-        });
+            entries.select_nth_unstable_by(mid, |a, b| {
+                a.center.z.total_cmp(&b.center.z).then_with(|| a.idx.cmp(&b.idx))
+            });
+        }
         mid
     }
 
-    fn range_aabb(indices: &[u32], start: usize, end: usize, aabb_of: &impl Fn(usize) -> Aabb) -> Aabb {
+    fn range_aabb_and_max(
+        entries: &[BuildEntry],
+        aabb_of: &impl Fn(usize) -> Aabb,
+    ) -> (Aabb, u32) {
         let mut bb = Aabb::empty();
-        for &idx in &indices[start..end] {
-            let tbb = aabb_of(idx as usize);
+        let mut max_i = 0u32;
+        for e in entries {
+            let tbb = aabb_of(e.idx as usize);
             bb.min = bb.min.min(tbb.min);
             bb.max = bb.max.max(tbb.max);
+            max_i = max_i.max(e.idx);
         }
-        bb
+        (bb, max_i)
     }
 
     fn build_rec(
         nodes: &mut Vec<BvhNode4>,
-        indices: &mut [u32],
-        start: usize,
-        end: usize,
+        entries: &mut [BuildEntry],
+        base_offset: usize,
         aabb_of: &impl Fn(usize) -> Aabb,
-        center_key_of: &impl Fn(usize) -> Vec3,
-    ) -> (u32, Aabb) {
+    ) -> (u32, Aabb, u32) {
         let node_idx = nodes.len() as u32;
         nodes.push(BvhNode4::EMPTY);
 
-        let count = end - start;
-        let mut ranges: SmallVec<[(usize, usize); 4]> = SmallVec::new();
+        let count = entries.len();
+        let mut ranges = [(0usize, 0usize); 4];
+        let mut n_ranges = 0usize;
         if count <= 4 {
             for k in 0..count {
-                ranges.push((start + k, start + k + 1));
+                ranges[n_ranges] = (k, k + 1);
+                n_ranges += 1;
             }
         } else {
-            let mid = Self::partition_2way(indices, start, end, center_key_of);
-            if mid - start >= 2 {
-                let lm = Self::partition_2way(indices, start, mid, center_key_of);
-                ranges.push((start, lm));
-                ranges.push((lm, mid));
+            let mid = Self::partition_2way(entries);
+            if mid >= 2 {
+                let lm = Self::partition_2way(&mut entries[..mid]);
+                ranges[n_ranges] = (0, lm);
+                n_ranges += 1;
+                ranges[n_ranges] = (lm, mid);
+                n_ranges += 1;
             } else {
-                ranges.push((start, mid));
+                ranges[n_ranges] = (0, mid);
+                n_ranges += 1;
             }
-            if end - mid >= 2 {
-                let rm = Self::partition_2way(indices, mid, end, center_key_of);
-                ranges.push((mid, rm));
-                ranges.push((rm, end));
+            if count - mid >= 2 {
+                let rm = mid + Self::partition_2way(&mut entries[mid..]);
+                ranges[n_ranges] = (mid, rm);
+                n_ranges += 1;
+                ranges[n_ranges] = (rm, count);
+                n_ranges += 1;
             } else {
-                ranges.push((mid, end));
+                ranges[n_ranges] = (mid, count);
+                n_ranges += 1;
             }
         }
 
         let mut node = BvhNode4::EMPTY;
         let mut union_bb = Aabb::empty();
-        for (lane, &(lo, hi)) in ranges.iter().enumerate() {
+        let mut node_max = 0u32;
+        for (lane, &(lo, hi)) in ranges[..n_ranges].iter().enumerate() {
             let len = hi - lo;
-            let child_bb = if len <= MAX_LEAF_SIZE {
-                node.child[lane] = lo as u32;
-                node.count[lane] = len as u32;
-                Self::range_aabb(indices, lo, hi, aabb_of)
+            let (child_bb, child_max) = if len <= MAX_LEAF_SIZE {
+                node.child_count[lane] = BvhNode4::pack_leaf((base_offset + lo) as u32, len as u32);
+                Self::range_aabb_and_max(&entries[lo..hi], aabb_of)
             } else {
-                let (c_idx, c_bb) =
-                    Self::build_rec(nodes, indices, lo, hi, aabb_of, center_key_of);
-                node.child[lane] = c_idx;
-                node.count[lane] = 0;
-                c_bb
+                let (c_idx, c_bb, c_max) =
+                    Self::build_rec(nodes, &mut entries[lo..hi], base_offset + lo, aabb_of);
+                node.child_count[lane] = BvhNode4::pack_internal(c_idx);
+                (c_bb, c_max)
             };
+            node.max_idx[lane] = child_max;
             node.set_bounds(lane, &child_bb);
             union_bb.min = union_bb.min.min(child_bb.min);
             union_bb.max = union_bb.max.max(child_bb.max);
+            node_max = node_max.max(child_max);
         }
 
         nodes[node_idx as usize] = node;
-        (node_idx, union_bb)
+        (node_idx, union_bb, node_max)
     }
 
     /// Visit every leaf slice whose parent lane AABB overlaps `query` padded by `eps`.
@@ -315,7 +503,7 @@ impl Bvh4 {
         let qmin_z = F32x4::splat(f64_to_f32_down(qmin.z));
         let qmax_z = F32x4::splat(f64_to_f32_up(qmax.z));
 
-        let mut stack: SmallVec<[u32; 64]> = SmallVec::new();
+        let mut stack: TraversalStack<u32> = TraversalStack::new();
         stack.push(0);
         while let Some(ni) = stack.pop() {
             let node = &self.nodes[ni as usize];
@@ -330,19 +518,112 @@ impl Bvh4 {
             while mask != 0 {
                 let lane = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
-                let c = node.child[lane];
-                if c == EMPTY_CHILD {
+                let packed = node.child_count[lane];
+                if packed == EMPTY_CHILD {
                     continue;
                 }
-                let cnt = node.count[lane];
-                if cnt > 0 {
-                    let s = c as usize;
-                    visit_leaf(&self.indices[s..s + cnt as usize]);
+                let child = packed >> COUNT_BITS;
+                let cnt = (packed & COUNT_MASK) as usize;
+                if cnt != 0 {
+                    let s = child as usize;
+                    visit_leaf(&self.indices[s..s + cnt]);
                 } else {
-                    stack.push(c);
+                    stack.push(child);
                 }
             }
         }
+    }
+
+    /// Visit every leaf slice whose parent lane AABB overlaps `query` padded by `eps` AND whose
+    /// subtree contains at least one primitive with index `> min_idx`, pruning subtrees with
+    /// `max_idx[k] <= min_idx` in SIMD before pushing or visiting.
+    #[inline]
+    pub fn for_each_aabb_overlap_gt(
+        &self,
+        query: &Aabb,
+        eps: f64,
+        min_idx: u32,
+        mut visit_leaf: impl FnMut(&[u32]),
+    ) {
+        self.try_for_each_aabb_overlap_gt(query, eps, min_idx, |leaf| {
+            visit_leaf(leaf);
+            true
+        });
+    }
+
+    /// Early-exit variant of [`Self::for_each_aabb_overlap_gt`]: stops immediately and returns
+    /// `false` if `visit_leaf` returns `false`, preserving the exact DFS leaf order of
+    /// [`Self::for_each_aabb_overlap`].
+    #[inline]
+    pub fn try_for_each_aabb_overlap_gt(
+        &self,
+        query: &Aabb,
+        eps: f64,
+        min_idx: u32,
+        mut visit_leaf: impl FnMut(&[u32]) -> bool,
+    ) -> bool {
+        if self.nodes.is_empty()
+            || self.root_max_idx <= min_idx
+            || !query.is_valid()
+            || eps.is_nan()
+        {
+            return true;
+        }
+        let qmin = query.min - Vec3::splat(eps);
+        let qmax = query.max + Vec3::splat(eps);
+        if qmin.x > qmax.x || qmin.y > qmax.y || qmin.z > qmax.z {
+            return true;
+        }
+        let rb = &self.root_aabb;
+        if rb.max.x < qmin.x
+            || rb.min.x > qmax.x
+            || rb.max.y < qmin.y
+            || rb.min.y > qmax.y
+            || rb.max.z < qmin.z
+            || rb.min.z > qmax.z
+        {
+            return true;
+        }
+
+        let qmin_x = F32x4::splat(f64_to_f32_down(qmin.x));
+        let qmax_x = F32x4::splat(f64_to_f32_up(qmax.x));
+        let qmin_y = F32x4::splat(f64_to_f32_down(qmin.y));
+        let qmax_y = F32x4::splat(f64_to_f32_up(qmax.y));
+        let qmin_z = F32x4::splat(f64_to_f32_down(qmin.z));
+        let qmax_z = F32x4::splat(f64_to_f32_up(qmax.z));
+
+        let mut stack: TraversalStack<u32> = TraversalStack::new();
+        stack.push(0);
+        while let Some(ni) = stack.pop() {
+            let node = &self.nodes[ni as usize];
+            let hit_mask = Mask32x4::u32_gt_splat(&node.max_idx, min_idx)
+                .and(F32x4::load_slice(&node.max_x).ge(qmin_x))
+                .and(qmax_x.ge(F32x4::load_slice(&node.min_x)))
+                .and(F32x4::load_slice(&node.max_y).ge(qmin_y))
+                .and(qmax_y.ge(F32x4::load_slice(&node.min_y)))
+                .and(F32x4::load_slice(&node.max_z).ge(qmin_z))
+                .and(qmax_z.ge(F32x4::load_slice(&node.min_z)));
+            let mut mask = hit_mask.bitmask();
+            while mask != 0 {
+                let lane = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let packed = node.child_count[lane];
+                if packed == EMPTY_CHILD {
+                    continue;
+                }
+                let child = packed >> COUNT_BITS;
+                let cnt = (packed & COUNT_MASK) as usize;
+                if cnt != 0 {
+                    let s = child as usize;
+                    if !visit_leaf(&self.indices[s..s + cnt]) {
+                        return false;
+                    }
+                } else {
+                    stack.push(child);
+                }
+            }
+        }
+        true
     }
 
     /// Collect candidate primitive indices whose leaf lane AABB overlaps `query` padded by `eps`.
@@ -370,24 +651,25 @@ impl Bvh4 {
         if self.nodes.is_empty() {
             return true;
         }
-        let mut stack: SmallVec<[u32; 64]> = SmallVec::new();
+        let mut stack: TraversalStack<u32> = TraversalStack::new();
         if !self.f32_dist_safe || !coords_fit_f32(p_lo) || !coords_fit_f32(p_hi) {
             stack.push(0);
             while let Some(ni) = stack.pop() {
                 let node = &self.nodes[ni as usize];
                 for lane in 0..4 {
-                    let c = node.child[lane];
-                    if c == EMPTY_CHILD {
+                    let packed = node.child_count[lane];
+                    if packed == EMPTY_CHILD {
                         continue;
                     }
-                    let cnt = node.count[lane];
-                    if cnt > 0 {
-                        let s = c as usize;
-                        if !visit_leaf(&self.indices[s..s + cnt as usize]) {
+                    let child = packed >> COUNT_BITS;
+                    let cnt = (packed & COUNT_MASK) as usize;
+                    if cnt != 0 {
+                        let s = child as usize;
+                        if !visit_leaf(&self.indices[s..s + cnt]) {
                             return false;
                         }
                     } else {
-                        stack.push(c);
+                        stack.push(child);
                     }
                 }
             }
@@ -424,18 +706,19 @@ impl Bvh4 {
             while mask != 0 {
                 let lane = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
-                let c = node.child[lane];
-                if c == EMPTY_CHILD {
+                let packed = node.child_count[lane];
+                if packed == EMPTY_CHILD {
                     continue;
                 }
-                let cnt = node.count[lane];
-                if cnt > 0 {
-                    let s = c as usize;
-                    if !visit_leaf(&self.indices[s..s + cnt as usize]) {
+                let child = packed >> COUNT_BITS;
+                let cnt = (packed & COUNT_MASK) as usize;
+                if cnt != 0 {
+                    let s = child as usize;
+                    if !visit_leaf(&self.indices[s..s + cnt]) {
                         return false;
                     }
                 } else {
-                    stack.push(c);
+                    stack.push(child);
                 }
             }
         }
@@ -477,7 +760,7 @@ impl Bvh4 {
         let qmin_z = F32x4::splat(f64_to_f32_down(query.min.z));
         let qmax_z = F32x4::splat(f64_to_f32_up(query.max.z));
 
-        let mut stack: SmallVec<[(u32, f64); 64]> = SmallVec::new();
+        let mut stack: TraversalStack<(u32, f64)> = TraversalStack::new();
         stack.push((0, root_d2));
         while let Some((ni, node_d2)) = stack.pop() {
             if if allow_equal {
@@ -504,10 +787,11 @@ impl Bvh4 {
                 [0.0; 4]
             };
 
-            let mut internal: SmallVec<[(u32, f64); 4]> = SmallVec::new();
+            let mut internal = [(0u32, 0.0f64); 4];
+            let mut n_internal = 0usize;
             for (lane, &lb) in d2_lanes.iter().enumerate() {
-                let c = node.child[lane];
-                if c == EMPTY_CHILD {
+                let packed = node.child_count[lane];
+                if packed == EMPTY_CHILD {
                     continue;
                 }
                 if if allow_equal {
@@ -517,21 +801,24 @@ impl Bvh4 {
                 } {
                     continue;
                 }
-                let cnt = node.count[lane];
-                if cnt > 0 {
-                    let s = c as usize;
-                    if visit_leaf(&self.indices[s..s + cnt as usize], best_d2) {
+                let child = packed >> COUNT_BITS;
+                let cnt = (packed & COUNT_MASK) as usize;
+                if cnt != 0 {
+                    let s = child as usize;
+                    if visit_leaf(&self.indices[s..s + cnt], best_d2) {
                         return true;
                     }
                 } else {
-                    internal.push((c, lb));
+                    internal[n_internal] = (child, lb);
+                    n_internal += 1;
                 }
             }
 
             // Push farthest internal children first so the closest child pops next, re-filtering
             // against any `*best_d2` improvement discovered in sibling leaves above.
-            internal.sort_by(|a, b| b.1.total_cmp(&a.1));
-            for (c, lb) in internal {
+            let slice = &mut internal[..n_internal];
+            slice.sort_by(|a, b| b.1.total_cmp(&a.1));
+            for &(c, lb) in slice.iter() {
                 if if allow_equal {
                     lb <= *best_d2
                 } else {
@@ -561,8 +848,10 @@ impl Bvh4 {
             return;
         };
 
-        let use_simd =
-            self.f32_dist_safe && coords_fit_f32(origin) && pad.is_finite() && pad.abs() <= F32_DIST_SAFE_LIMIT;
+        let use_simd = self.f32_dist_safe
+            && coords_fit_f32(origin)
+            && pad.is_finite()
+            && pad.abs() <= F32_DIST_SAFE_LIMIT;
         let zero = F32x4::splat(0.0);
         let all_true = zero.ge(zero);
 
@@ -572,7 +861,7 @@ impl Bvh4 {
             RayAxisPrep::new(origin.z, dir.z, pad),
         ];
 
-        let mut stack: SmallVec<[(u32, f64); 64]> = SmallVec::new();
+        let mut stack: TraversalStack<(u32, f64)> = TraversalStack::new();
         stack.push((0, root_tmin));
         while let Some((ni, node_tmin)) = stack.pop() {
             if node_tmin > *best_t {
@@ -581,16 +870,17 @@ impl Bvh4 {
             let node = &self.nodes[ni as usize];
             if !use_simd {
                 for lane in 0..4 {
-                    let c = node.child[lane];
-                    if c == EMPTY_CHILD {
+                    let packed = node.child_count[lane];
+                    if packed == EMPTY_CHILD {
                         continue;
                     }
-                    let cnt = node.count[lane];
-                    if cnt > 0 {
-                        let s = c as usize;
-                        visit_leaf(&self.indices[s..s + cnt as usize], best_t);
+                    let child = packed >> COUNT_BITS;
+                    let cnt = (packed & COUNT_MASK) as usize;
+                    if cnt != 0 {
+                        let s = child as usize;
+                        visit_leaf(&self.indices[s..s + cnt], best_t);
                     } else {
-                        stack.push((c, 0.0));
+                        stack.push((child, 0.0));
                     }
                 }
                 continue;
@@ -648,28 +938,32 @@ impl Bvh4 {
                 continue;
             }
             let tmin_lanes = tmin.to_array();
-            let mut internal: SmallVec<[(u32, f64); 4]> = SmallVec::new();
+            let mut internal = [(0u32, 0.0f64); 4];
+            let mut n_internal = 0usize;
             while mask != 0 {
                 let lane = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
-                let c = node.child[lane];
-                if c == EMPTY_CHILD {
+                let packed = node.child_count[lane];
+                if packed == EMPTY_CHILD {
                     continue;
                 }
                 let lb = tmin_lanes[lane] as f64;
                 if lb > *best_t {
                     continue;
                 }
-                let cnt = node.count[lane];
-                if cnt > 0 {
-                    let s = c as usize;
-                    visit_leaf(&self.indices[s..s + cnt as usize], best_t);
+                let child = packed >> COUNT_BITS;
+                let cnt = (packed & COUNT_MASK) as usize;
+                if cnt != 0 {
+                    let s = child as usize;
+                    visit_leaf(&self.indices[s..s + cnt], best_t);
                 } else {
-                    internal.push((c, lb));
+                    internal[n_internal] = (child, lb);
+                    n_internal += 1;
                 }
             }
-            internal.sort_by(|a, b| b.1.total_cmp(&a.1));
-            for (c, lb) in internal {
+            let slice = &mut internal[..n_internal];
+            slice.sort_by(|a, b| b.1.total_cmp(&a.1));
+            for &(c, lb) in slice.iter() {
                 if lb <= *best_t {
                     stack.push((c, lb));
                 }
@@ -777,12 +1071,18 @@ mod tests {
             -1.0e-300,
             1.0e-45,
             -1.0e-45,
+            f32::MIN_POSITIVE as f64,
+            -(f32::MIN_POSITIVE as f64),
             1.0 / 3.0,
             -1.0 / 3.0,
             std::f64::consts::PI,
             -std::f64::consts::PI,
             1.0e20,
             -1.0e20,
+            f32::MAX as f64,
+            -(f32::MAX as f64),
+            (f32::MAX as f64) * (1.0 + 1.0e-7),
+            -(f32::MAX as f64) * (1.0 + 1.0e-7),
             1.0e60,
             -1.0e60,
         ];
@@ -792,6 +1092,12 @@ mod tests {
             assert!(lo <= v, "down({v}) = {lo} > {v}");
             assert!(hi >= v, "up({v}) = {hi} < {v}");
         }
+        assert_eq!(f64_to_f32_down(f64::INFINITY), f32::INFINITY);
+        assert_eq!(f64_to_f32_up(f64::INFINITY), f32::INFINITY);
+        assert_eq!(f64_to_f32_down(f64::NEG_INFINITY), f32::NEG_INFINITY);
+        assert_eq!(f64_to_f32_up(f64::NEG_INFINITY), f32::NEG_INFINITY);
+        assert!(f64_to_f32_down(f64::NAN).is_nan());
+        assert!(f64_to_f32_up(f64::NAN).is_nan());
     }
 
     #[test]
@@ -828,6 +1134,20 @@ mod tests {
             }
         }
 
+        // Verify `for_each_aabb_overlap_gt` visits the exact same `j > min_idx` stream in order.
+        for min_idx in [0u32, 1, 17, 48, 95, 96, 200] {
+            let expected: Vec<u32> = cands.iter().copied().filter(|&j| j > min_idx).collect();
+            let mut got = Vec::new();
+            bvh.for_each_aabb_overlap_gt(&q, 1e-4, min_idx, |leaf| {
+                for &j in leaf {
+                    if j > min_idx {
+                        got.push(j);
+                    }
+                }
+            });
+            assert_eq!(got, expected, "mismatch for min_idx={min_idx}");
+        }
+
         let probe = Aabb {
             min: Vec3::new(4.123, -3.456, 2.789),
             max: Vec3::new(4.123, -3.456, 2.789),
@@ -850,5 +1170,41 @@ mod tests {
             (bvh_best - exact_best).abs() <= 1e-12,
             "bvh_best={bvh_best} exact_best={exact_best}"
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn bvh4_parallel_depth1_matches_sequential_bit_for_bit() {
+        let boxes: Vec<Aabb> = (0..128)
+            .map(|i| {
+                let x = ((i * 37) % 29) as f64 * 0.5 - 7.0;
+                let y = ((i * 53) % 31) as f64 * 0.5 - 7.5;
+                let z = ((i * 71) % 23) as f64 * 0.5 - 5.5;
+                Aabb {
+                    min: Vec3::new(x, y, z),
+                    max: Vec3::new(x + 0.45, y + 0.35, z + 0.55),
+                }
+            })
+            .collect();
+        let aabb_of = |i: usize| boxes[i];
+        let mut seq_entries: Vec<BuildEntry> = (0..boxes.len())
+            .map(|i| BuildEntry {
+                center: boxes[i].min + boxes[i].max,
+                idx: i as u32,
+            })
+            .collect();
+        let mut par_entries = seq_entries.clone();
+
+        let mut seq_nodes = Vec::new();
+        let (_, seq_bb, seq_max) = Bvh4::build_rec(&mut seq_nodes, &mut seq_entries, 0, &aabb_of);
+        let (par_nodes, par_bb, par_max) = Bvh4::build_parallel_depth1(&mut par_entries, &aabb_of);
+
+        assert_eq!(seq_nodes, par_nodes);
+        assert_eq!(seq_bb.min, par_bb.min);
+        assert_eq!(seq_bb.max, par_bb.max);
+        assert_eq!(seq_max, par_max);
+        let seq_idx: Vec<u32> = seq_entries.iter().map(|e| e.idx).collect();
+        let par_idx: Vec<u32> = par_entries.iter().map(|e| e.idx).collect();
+        assert_eq!(seq_idx, par_idx);
     }
 }
