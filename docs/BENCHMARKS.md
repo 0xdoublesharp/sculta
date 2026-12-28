@@ -2,6 +2,8 @@
 
 These results were measured on several versions of Sculta up to v0.5.0. They have not been rerun for v0.6.0. Sizes and timings depend on the version and the machine.
 
+The `Sculta-Pipe` language was improved after a first run on the same tasks, and the tables show the later results. See [how the language was refined](PHASE2_LANGUAGE_ABLATION.md).
+
 ## Summary
 
 | Metric | Stock Headless Blender 5.3 (`bpy`) | **Sculta** | Improvement |

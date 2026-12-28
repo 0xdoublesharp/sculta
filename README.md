@@ -22,9 +22,9 @@ EOF
 - **Made for language models.** Scripts are short, and you pick edges by name (`top_rim`, `vertical`) instead of by number.
 - **Mistakes don't slip through.** Every result is checked for gaps and broken edges. A step that fails is undone, with an error that says why.
 - **The agent can see its work.** Each run reports size, volume and defects as text, and can render a preview image.
-- **Small and portable.** One native program under 8 MB, or 3 MB of WebAssembly for Node.js, browsers and edge workers.
+- **Small and portable.** Native programs under 8 MB each, or 3 MB of WebAssembly for Node.js, browsers and edge workers.
 
-In a test with 12 AI models, agents using Sculta solved **95.5%** of tasks within three tries, against 79.1% with Blender's Python API, and wrote **3.5× fewer tokens**. [See all benchmarks](docs/BENCHMARKS.md).
+In tests of an earlier version with 12 AI models, Sculta scripts passed **95.5%** of tasks within three tries, against 79.1% for Blender's Python API, and took **3.5× fewer tokens** to write. [See all benchmarks](docs/BENCHMARKS.md).
 
 ## Install
 
@@ -36,7 +36,7 @@ In a test with 12 AI models, agents using Sculta solved **95.5%** of tasks withi
 curl -fsSL https://raw.githubusercontent.com/wrong-nebula/sculta/main/scripts/install.sh | sh
 ```
 
-**Native program for Windows:**
+**Native program for Windows** (64-bit Intel or AMD):
 
 ```powershell
 irm https://raw.githubusercontent.com/wrong-nebula/sculta/main/scripts/install.ps1 | iex
@@ -113,7 +113,13 @@ It has no dependencies. See how to use it in [Cloudflare Workers, edge runtimes 
 | CAD and 2D | `.step`, `.dxf`, `.svg` |
 | 3D editors and voxels | `.dae`, `.vox`, `.fbx`, `.blend` |
 
-Most formats work in both directions. Three exceptions: reading `.step` needs the separate `sculta-cad` tool, writing `.fbx` needs Blender, and `.blend` needs Blender both ways. See the [full format table](docs/reference/language-and-formats.md#export-and-import-formats).
+Most formats can be both read and written. The exceptions:
+
+- `.dxf` and `.svg` are read as flat outlines and turned into solid shapes.
+- Reading `.step` needs `sculta-cad`, a separate tool you build from source.
+- Writing `.fbx` needs Blender, and `.blend` needs it both ways.
+
+See the [full format table](docs/reference/language-and-formats.md#export-and-import-formats).
 
 ## Documentation
 
