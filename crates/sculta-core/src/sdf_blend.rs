@@ -41,6 +41,30 @@ struct SdfMesh {
     bounds: Aabb,
 }
 
+/// Distances to one mesh along a grid row, in order of increasing x. A step changes a distance by
+/// at most its own length, so each result limits the search for the next.
+struct RowDistance<'a> {
+    mesh: &'a SdfMesh,
+    x: f64,
+    dist: f64,
+}
+
+impl<'a> RowDistance<'a> {
+    fn new(mesh: &'a SdfMesh) -> Self {
+        Self { mesh, x: 0.0, dist: f64::INFINITY }
+    }
+
+    /// Unsigned distance at `p`. `h` is the grid spacing and sets the allowance for rounding.
+    fn at(&mut self, p: Vec3, h: f64) -> f64 {
+        let reach = self.dist + (p.x - self.x);
+        self.x = p.x;
+        self.dist = self
+            .mesh
+            .unsigned_dist_within(p, reach * (1.0 + 1e-9) + 1e-9 * h);
+        self.dist
+    }
+}
+
 impl SdfMesh {
     fn build(mesh: &PolyMesh) -> Result<Self, String> {
         let mut tris = Vec::with_capacity(mesh.faces.len() * 2);
@@ -78,12 +102,11 @@ impl SdfMesh {
         self.unsigned_dist_within(p, f64::INFINITY)
     }
 
-    /// [`Self::unsigned_dist`] given an upper bound on the answer, which prunes the search. A
-    /// bound that turns out too small falls back to the unbounded search.
+    /// Same result as [`Self::unsigned_dist`], found sooner when the distance is below `bound`.
     fn unsigned_dist_within(&self, p: Vec3, bound: f64) -> f64 {
         let pbb = Aabb { min: p, max: p };
-        let start_d2 = bound * bound;
-        let mut best_d2 = start_d2;
+        let bound_d2 = bound * bound;
+        let mut best_d2 = bound_d2;
         self.bvh
             .traverse_closest(&pbb, &mut best_d2, false, |leaf, cur| {
                 for &ti in leaf {
@@ -103,8 +126,8 @@ impl SdfMesh {
                 }
                 false
             });
-        if best_d2 >= start_d2 && start_d2 < f64::INFINITY {
-            return self.unsigned_dist_within(p, f64::INFINITY);
+        if best_d2 >= bound_d2 && bound_d2.is_finite() {
+            return self.unsigned_dist(p);
         }
         best_d2.sqrt()
     }
@@ -429,9 +452,8 @@ pub fn smooth_boolean(
         let pz = origin.z + (z as f64) * h;
         for y in 1..(ny - 1) {
             let py = origin.y + (y as f64) * h;
-            // Distances at the last evaluated point of this row: the distance field is
-            // 1-Lipschitz, so they bound the next point's distances by the step between them.
-            let mut last: Option<(f64, f64, f64)> = None;
+            let mut row_a = RowDistance::new(&sdf_a);
+            let mut row_b = RowDistance::new(&sdf_b);
             for x in 1..(nx - 1) {
                 let px = origin.x + (x as f64) * h;
                 let p = Vec3::new(px, py, pz);
@@ -444,16 +466,9 @@ pub fn smooth_boolean(
                     || (aabb_contains(&near_b_box, p) && has_neighbor_flip(&in_b, x, y, z));
 
                 let val = if near_surf {
-                    let bound = |d: f64, step: f64| (d + step) * (1.0 + 1e-9) + 1e-9 * h;
-                    let (bound_a, bound_b) = last
-                        .map_or((f64::INFINITY, f64::INFINITY), |(lx, da, db)| {
-                            (bound(da, px - lx), bound(db, px - lx))
-                        });
-                    let da_abs = sdf_a.unsigned_dist_within(p, bound_a);
-                    let db_abs = sdf_b.unsigned_dist_within(p, bound_b);
-                    last = Some((px, da_abs, db_abs));
-                    let da = if ia { -da_abs } else { da_abs };
-                    let db = if ib { -db_abs } else { db_abs };
+                    let signed = |dist: f64, inside: bool| if inside { -dist } else { dist };
+                    let da = signed(row_a.at(p, h), ia);
+                    let db = signed(row_b.at(p, h), ib);
                     combine_sdf(da, db, op, k)
                 } else {
                     let raw_in = match op {

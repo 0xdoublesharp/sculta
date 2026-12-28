@@ -32,14 +32,13 @@ Every expression in `Sculta-Pipe` can use these, inside `at=[...]` comprehension
 | `min(a, b, ...)`, `max(a, b, ...)` | Smallest or largest of two or more numbers. Bare `min` and `max` are still selector keywords, as in `align(z, min)`. | Fewer than two numbers |
 | `clamp(x, lo, hi)` | `x` held inside `[lo, hi]`. | `lo > hi` |
 | `"tile_" + i` | When either operand is a string, join strings and numbers from left to right. Use parentheses for arithmetic, as in `"tile_" + (i + 1)`. | Invalid operand or more than 16 MiB of combined join results in one evaluation |
-| `len(xs)` | Count the top-level items in a list or the Unicode scalar values in a string. | The input is neither a list nor a string |
-| `sum(xs)` | Add the numbers in a list from left to right. An empty list gives zero. | The input is not a numeric list or the total is non-finite |
+| `len(xs)` | Number of top-level items in a list, or of Unicode scalar values in a string. | `xs` is neither a list nor a string |
+| `sum(xs)` | Total of a list of numbers, added from left to right. An empty list gives `0`. | Not a list of numbers, or a total that is not finite |
 | `pow(base, exp)` | `base` raised to `exp`. | A result that is not finite, such as `pow(-8, 1/3)` |
 | `rand(i, seed=0)` | A number in `[0, 1)` fixed by `i` and `seed`. It has no state, so the same whole-number arguments give the same number on every run, platform and call order; use the loop index and a literal seed, as in `rand(i, 7)`. | `i` or `seed` is not a whole number from `-2^32` to `2^32` |
 
 A zero result is always `0`, never `-0`, and a result that is not finite is an error.
-Pass one input to `len` or `sum`, either by position or with the keyword `xs=` or `list=`.
-For example, `p = box(len([1,2,3]), sum([1,2,3]), len("abcd"))` builds a 3 × 6 × 4 box.
+`len` and `sum` take exactly one input, given by position, as `xs=` or as `list=`. With `gaps = [0.2, 0.3, 0.5]`, `box(sum(gaps) + len(gaps), len("ABCD"), 1)` is a 4 x 4 x 1 box: the gaps add up to 1, there are 3 of them, and the string has 4 characters.
 
 `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, and `pow` come from the platform maths library and can differ in the last bit (1 ULP) between native and WASM builds.
 `floor`, `ceil`, `round` and `%` of such a value can therefore differ between the two when it sits exactly on a boundary, as in any language that uses the platform library.

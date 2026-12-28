@@ -205,11 +205,18 @@ const glb = await exportMesh(`flange = box(4, 2, 0.4) | cut(cyl(0.5, 1))`, "glb"
 const png = await renderPng(`flange = box(4, 2, 0.4) | cut(cyl(0.5, 1))`, 512);
 ```
 
-To place a preview over another image, use
-`session.exportViewPngBytes({ view: "top", transparent: true, labels: false })`.
-`transparent` writes an RGBA PNG. Setting `labels` to `false` centres the model
-and removes view names and quad dividers. Both options work independently
-on a single part or the full scene (`scene: true`).
+A session can also render a cutout for compositing:
+
+```js
+import { loadSculta } from "sculta-3d";
+
+const session = (await loadSculta()).createSession();
+session.eval(`flange = box(4, 2, 0.4) | cut(cyl(0.5, 1))`);
+const cutout = session.exportViewPngBytes({ view: "top", transparent: true, labels: false });
+session.free();
+```
+
+`transparent: true` writes RGBA pixels on an empty background. `labels: false` removes the view names and dividers and centres the model. Both work for one part or, with `scene: true`, for the whole scene.
 
 ### Native Binaries (Linux, macOS, Windows)
 
@@ -403,4 +410,4 @@ Across 46 low-level optimization passes targeting the `Sculta-Pipe` evaluator, B
 
 ## License
 
-GNU General Public License v3.0 or later (`GPL-3.0-or-later`) — see [`LICENSE`](LICENSE).
+MIT License — see [`LICENSE`](LICENSE).

@@ -1188,52 +1188,40 @@ fn append_analytic_step_solid_inner(
         if !s.is_valid() {
             return None;
         }
-        // A plane only ever matches a plane and a quadric a quadric, so search one list.
+        // Registered planes already face outward; quadrics keep their own orientation flag.
         let is_plane = matches!(s, AnalyticSurface::Plane { .. });
-        let same_kind = if is_plane {
-            &mut canon_planes
+        let sense = is_plane || sr.same_sense;
+        let known_id = if is_plane {
+            canon_planes.iter().find(|&&id| {
+                canon_surfs[id as usize].same_oriented_plane(true, &s, sr.same_sense, merge_tol)
+            })
         } else {
-            &mut canon_quadrics
+            canon_quadrics.iter().find(|&&id| {
+                canon_surfs[id as usize].same_oriented_quadric(true, &s, true, merge_tol)
+            })
         };
-        let found = same_kind.iter().copied().find(|&idx| {
-            let existing = &canon_surfs[idx as usize];
-            if is_plane {
-                existing.same_oriented_plane(true, &s, sr.same_sense, merge_tol)
-            } else {
-                existing.same_oriented_quadric(true, &s, true, merge_tol)
+        let id = match known_id {
+            Some(&id) => id,
+            None => {
+                let new_id = canon_surfs.len() as u32;
+                let stored = match s {
+                    AnalyticSurface::Plane { origin, normal, ref_dir } if !sr.same_sense => {
+                        AnalyticSurface::Plane {
+                            origin,
+                            normal: -normal,
+                            ref_dir: ortho_ref_dir(-normal, Some(ref_dir)),
+                        }
+                    }
+                    _ => s,
+                };
+                if is_plane { &mut canon_planes } else { &mut canon_quadrics }.push(new_id);
+                surf_tols.push(surface_validation_tol(&stored, char_len));
+                canon_surfs.push(stored);
+                new_id
             }
-        });
-        if let Some(idx) = found {
-            let mapped = SurfaceRef::new(idx, is_plane || sr.same_sense);
-            canon_map[slot] = Some(mapped);
-            return Some(mapped);
-        }
-        // Normalize Plane so stored normal matches its effective outward orientation (`same_sense = true`).
-        let (stored, sense) = match s {
-            AnalyticSurface::Plane {
-                origin,
-                normal,
-                ref_dir,
-            } if !sr.same_sense => {
-                let n = -normal;
-                (
-                    AnalyticSurface::Plane {
-                        origin,
-                        normal: n,
-                        ref_dir: ortho_ref_dir(n, Some(ref_dir)),
-                    },
-                    true,
-                )
-            }
-            _ => (s, sr.same_sense),
         };
-        let new_id = canon_surfs.len() as u32;
-        same_kind.push(new_id);
-        surf_tols.push(surface_validation_tol(&stored, char_len));
-        canon_surfs.push(stored);
-        let mapped = SurfaceRef::new(new_id, sense);
-        canon_map[slot] = Some(mapped);
-        Some(mapped)
+        canon_map[slot] = Some(SurfaceRef::new(id, sense));
+        canon_map[slot]
     };
 
     // 2. Canonicalize surfaces inline, triangulate, and validate every triangle against its tagged
