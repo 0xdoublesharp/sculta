@@ -778,6 +778,17 @@ fn pack_weld_normal(n: [f32; 3]) -> u64 {
     q(n[0]) | (q(n[1]) << 16) | (q(n[2]) << 32)
 }
 
+// Weld on the exact f32 position. A rounded grid can put two distinct corners in one
+// bucket, which collapses the thin triangle between them. `-0.0` welds with `0.0`.
+#[inline]
+fn weld_pos_bits(x: f32) -> i64 {
+    if x == 0.0 {
+        0
+    } else {
+        i64::from(x.to_bits())
+    }
+}
+
 /// Pack `mesh` into one glTF primitive per used material, in material order, welding corners
 /// that agree in position, normal, UV and colour.
 /// Positions are scaled by `scale` (`unit.meters_per_unit()`) to glTF metres.
@@ -791,7 +802,6 @@ fn pack_glb_primitives_with_mode(
     scale: f64,
     by_corner: bool,
 ) -> Vec<PackedGlbPrim> {
-    let pos_quant = 1e6 / scale.clamp(1e-12, 1.0);
     let conv = |p: Vec3| -> [f32; 3] {
         if yup {
             [p.x as f32, p.z as f32, (-p.y) as f32]
@@ -934,11 +944,7 @@ fn pack_glb_primitives_with_mode(
                     let p = conv(v);
                     let n = normalize_f32_unit(conv(n_c), fallback_n, yup);
                     let key: PlainKey = (
-                        [
-                            (p[0] as f64 * pos_quant).round() as i64,
-                            (p[1] as f64 * pos_quant).round() as i64,
-                            (p[2] as f64 * pos_quant).round() as i64,
-                        ],
+                        p.map(weld_pos_bits),
                         pack_weld_normal(n),
                     );
                     if (keys.len() + 1) * 2 > slots.len() {
@@ -1305,11 +1311,7 @@ fn pack_glb_primitives_with_mode(
                 let pos_key = if by_corner {
                     [fi as i64, ci as i64, 0]
                 } else {
-                    [
-                        (p[0] as f64 * pos_quant).round() as i64,
-                        (p[1] as f64 * pos_quant).round() as i64,
-                        (p[2] as f64 * pos_quant).round() as i64,
-                    ]
+                    p.map(weld_pos_bits)
                 };
                 let key = (
                     pos_key,
@@ -6463,6 +6465,26 @@ mod tests {
             out.clear();
             push_fixed10_str(&mut out, v);
             assert_eq!(out, format!("{v:.10}"), "iter {i} v={v:?}");
+        }
+    }
+
+    #[test]
+    fn glb_weld_keeps_triangles_thinner_than_a_micrometer() {
+        // Two corners 0.14 micrometers apart, first without UVs (plain path), then with UVs.
+        let mut mesh = PolyMesh::new();
+        mesh.verts = vec![
+            Vec3::new(0.001, 0.0, 0.0),
+            Vec3::new(0.001, 0.000_000_14, 0.0),
+            Vec3::new(0.003, 0.0, 0.0),
+        ];
+        mesh.add_face(vec![0, 1, 2], 1, None);
+        for with_uvs in [false, true] {
+            if with_uvs {
+                mesh.faces[0].uvs = vec![[0.0, 0.0]; 3];
+            }
+            let prims = pack_glb_primitives(&mesh, true, 1.0);
+            assert_eq!(prims[0].indices.len(), 3, "with_uvs={with_uvs}");
+            assert_eq!(prims[0].positions.len(), 3, "with_uvs={with_uvs}");
         }
     }
 
