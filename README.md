@@ -22,7 +22,7 @@ EOF
 - **Made for language models.** Scripts are short, and you pick edges by name (`top_rim`, `vertical`) instead of by number.
 - **Mistakes don't slip through.** Every result is checked for gaps and broken edges. A step that fails is undone, with an error that says why.
 - **The agent can see its work.** Each run reports size, volume and defects as text, and can render a preview image.
-- **Small and portable.** Native programs under 8 MB each, or 3 MB of WebAssembly for Node.js, browsers and edge workers.
+- **Small and portable.** Native programs under 9 MB each, or 3 MB of WebAssembly for Node.js, browsers and edge workers.
 
 In tests of an earlier version with 12 AI models, Sculta scripts passed **95.5%** of tasks within three tries, against 79.1% for Blender's Python API, and took **3.5× fewer tokens** to write. [See all benchmarks](docs/BENCHMARKS.md).
 
