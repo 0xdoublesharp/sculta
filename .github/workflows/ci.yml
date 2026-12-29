@@ -14,12 +14,14 @@ jobs:
   clippy:
     name: Clippy
     runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/cargo-cache
       - name: Run Clippy lints
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
