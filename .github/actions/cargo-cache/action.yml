@@ -1,5 +1,13 @@
-name: Cache compiled Cargo targets
-description: Reuse build output only for identical Rust sources and toolchains
+name: Cache Sculta CI builds
+description: Key each build by its compiler, configuration and source files
+inputs:
+  paths:
+    description: Build outputs to restore
+    required: true
+outputs:
+  hit:
+    description: Whether the build inputs matched exactly
+    value: ${{ steps.cache.outputs.cache-hit }}
 runs:
   using: composite
   steps:
@@ -7,26 +15,44 @@ runs:
       shell: bash
       run: |
         set -eo pipefail
-        # Include non-Rust inputs used by include_str! and the JPEG build script.
-        paths=(Cargo.toml Cargo.lock .cargo rust-toolchain rust-toolchain.toml crates grammar docs/reference/cli.md)
-        digest=$({
+        config=(Cargo.toml Cargo.lock 'crates/*/Cargo.toml' .cargo rust-toolchain rust-toolchain.toml
+                .github/workflows/ci.yml .github/actions/cargo-cache)
+        # The language crate embeds the grammar. Include build scripts and vendor
+        # inputs too, but keep integration tests out of production build keys.
+        sources=(grammar crates/sculta-core crates/sculta-lang)
+        case "${{ github.job }}" in
+          wasm-npm-smoke) sources+=(crates/sculta-wasm package.json) ;;
+          occt-step-verify) sources+=(crates/sculta-cli crates/sculta-mcp) ;;
+          rust-tests) sources=(grammar crates) ;;
+          *) exit 1 ;;
+        esac
+        sources+=(':(exclude)crates/*/tests/**')
+        base=$({
           rustc -vV
           cargo -V
-          git ls-tree -r HEAD -- "${paths[@]}"
+          echo "$ImageOS"
+          git ls-files -s -z -- "${config[@]}"
         } | git hash-object --stdin)
-        echo "digest=$digest" >> "$GITHUB_OUTPUT"
-        git ls-files -z -- "${paths[@]}" > "$RUNNER_TEMP/cargo-inputs"
+        digest=$(git ls-files -s -z -- "${sources[@]}" | git hash-object --stdin)
+        prefix="sculta-v2-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-$base-"
+        echo "key=$prefix$digest" >> "$GITHUB_OUTPUT"
+        if [[ "${{ github.job }}" == rust-tests ]]; then
+          # Cargo checks freshness on a partial hit. Never fall back for final binaries.
+          echo "fallback=$prefix" >> "$GITHUB_OUTPUT"
+          git ls-files -z -- "${config[@]}" "${sources[@]}" > "$RUNNER_TEMP/cargo-inputs"
+        fi
     - uses: actions/cache@v4
       id: cache
       with:
-        key: cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ steps.inputs.outputs.digest }}
-        path: |
-          ~/.cargo/registry
-          target
-    - name: Restore Cargo freshness for identical inputs
-      if: steps.cache.outputs.cache-hit == 'true'
+        key: ${{ steps.inputs.outputs.key }}
+        restore-keys: ${{ steps.inputs.outputs.fallback }}
+        path: ${{ inputs.paths }}
+    - name: Restore Cargo freshness for identical test inputs
+      if: github.job == 'rust-tests' && steps.cache.outputs.cache-hit == 'true'
       shell: bash
       run: |
-        # Checkout dates every file newer than the restored build. Only normalize
-        # the files in the exact tree digest. Cargo still checks its fingerprints.
+        # Checkout dates sources newer than the restored libraries. Normalize only
+        # exact matches. Integration tests are always compiled from this checkout.
         xargs -0 touch -h -d @946684800 -- < "$RUNNER_TEMP/cargo-inputs"
+    - uses: Swatinem/rust-cache@v2
+      if: github.job != 'rust-tests' && steps.cache.outputs.cache-hit != 'true'

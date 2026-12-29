@@ -10,18 +10,20 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CARGO_INCREMENTAL: "0"
+
 jobs:
   clippy:
     name: Clippy
     runs-on: ubuntu-latest
-    env:
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - uses: ./.github/actions/cargo-cache
+      # Always lint the checkout, including changes to clippy.toml.
+      - uses: Swatinem/rust-cache@v2
       - name: Run Clippy lints
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
@@ -32,6 +34,15 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: ./.github/actions/cargo-cache
+        with:
+          # Omit the large, individually linked integration test executables.
+          paths: |
+            ~/.cargo/registry
+            target/ci/.fingerprint
+            target/ci/build
+            target/ci/deps/lib*
+            target/ci/deps/sculta*
+            target/ci/sculta*
       - name: Run Rust workspace test suite
         run: >
           cargo test --locked --no-fail-fast --profile ci
@@ -49,11 +60,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
+      - name: Set aside the checked-in WASM so smoke tests require a CI build
+        run: mv wasm/sculta.wasm "$RUNNER_TEMP/checked-in.wasm"
       - uses: ./.github/actions/cargo-cache
-      - name: Install Binaryen (wasm-opt)
-        run: sudo apt-get update && sudo apt-get install -y binaryen
-      - name: Build WASM and run npm smoke tests
-        run: npm run build:wasm && npm test
+        id: wasm
+        with:
+          paths: wasm/sculta.wasm
+      - name: Build and optimize WASM
+        if: steps.wasm.outputs.hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y binaryen
+          wasm-opt --version
+          npm run build:wasm
+      - name: Run npm smoke tests
+        run: npm test
       - name: Check WASM size budget
         run: python3 scripts/check_budgets.py --wasm wasm/sculta.wasm
 
@@ -72,10 +93,17 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: ./.github/actions/cargo-cache
+        id: native
+        with:
+          paths: ${{ runner.temp }}/sculta-bin
       - uses: astral-sh/setup-uv@v5
       - name: Build release sculta CLI
-        run: cargo build --locked --release -p sculta-cli -p sculta-mcp
+        if: steps.native.outputs.hit != 'true'
+        run: |
+          cargo build --locked --release -p sculta-cli -p sculta-mcp
+          mkdir -p "$RUNNER_TEMP/sculta-bin"
+          cp target/release/{sculta,sculta-mcp} "$RUNNER_TEMP/sculta-bin/"
       - name: Check native binary & MCP schema budgets
-        run: python3 scripts/check_budgets.py --native target/release/sculta --mcp target/release/sculta-mcp
+        run: python3 scripts/check_budgets.py --native "$RUNNER_TEMP/sculta-bin/sculta" --mcp "$RUNNER_TEMP/sculta-bin/sculta-mcp"
       - name: Verify analytic B-Rep STEP exports with OpenCASCADE
-        run: uv run --python 3.12 --with cadquery-ocp python bench/verify_occt_step.py --suite
+        run: uv run --python 3.12 --with cadquery-ocp python bench/verify_occt_step.py --suite --sculta "$RUNNER_TEMP/sculta-bin/sculta"
