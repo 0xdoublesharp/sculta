@@ -9,7 +9,7 @@
 //! 4. <50 ms typical script evaluation + export latency proof.
 
 use sculta_core::boolean::BoolOp;
-use sculta_core::export::write_glb;
+use sculta_core::export::write_glb_bytes;
 use sculta_core::invariants::MeshInvariants;
 use sculta_core::math::Vec3;
 use sculta_core::selector::{EdgeSelector, FaceSelector};
@@ -281,9 +281,7 @@ fn test_deterministic_byte_identical_glb_replay() {
         s.add_cyl("hole", 0.25, 2.0, 24, Vec3::new(0.4, 0.0, 0.0), 'z').unwrap();
         s.boolean_parts("enc", "hole", BoolOp::Difference, false).unwrap();
         let mesh = s.merged_mesh(None).unwrap();
-        let p = std::env::temp_dir().join("sculta_det_test.glb");
-        write_glb(&mesh, &p, false).unwrap();
-        std::fs::read(&p).unwrap()
+        write_glb_bytes(&mesh, false).unwrap()
     };
     let a = build();
     let b = build();

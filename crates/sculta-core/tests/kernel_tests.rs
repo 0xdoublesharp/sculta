@@ -1,3 +1,5 @@
+mod common;
+
 use sculta_core::boolean::BoolOp;
 use sculta_core::invariants::MeshInvariants;
 use sculta_core::math::Vec3;
@@ -74,8 +76,7 @@ fn test_semantic_selectors_extrude_inset_subsurf() {
 
 #[test]
 fn test_all_12_benchmark_geometries_and_export() {
-    let out_dir = std::env::temp_dir().join("sculta_kernel_selfcheck");
-    std::fs::create_dir_all(&out_dir).unwrap();
+    let out_dir = common::ExportDir::new();
 
     let mut failures = Vec::new();
     let mut check = |name: &str, inv: MeshInvariants, ms: f64| {
@@ -470,7 +471,8 @@ fn test_pbr_materials_spatial_queries_and_headless_png_renderer() {
     assert!((cap_placed.aabb().min.z - 0.2).abs() < 1e-6);
 
     // Verify GLB contains PBR materials, omits unused TEXCOORD_0 when un-unwrapped, and emits TEXCOORD_0 after unwrap
-    let glb_path = std::env::temp_dir().join("sculta_pbr_test.glb");
+    let out_dir = common::ExportDir::new();
+    let glb_path = out_dir.join("sculta_pbr_test.glb");
     s.export(&glb_path, Some("flange")).unwrap();
     let glb_bytes = std::fs::read(&glb_path).unwrap();
     let glb_str = String::from_utf8_lossy(&glb_bytes);
@@ -493,7 +495,7 @@ fn test_pbr_materials_spatial_queries_and_headless_png_renderer() {
     );
 
     // Verify pure-Rust <5ms headless PNG software renderer
-    let png_path = std::env::temp_dir().join("sculta_preview_test.png");
+    let png_path = out_dir.join("sculta_preview_test.png");
     let t_r = Instant::now();
     s.render_preview(&png_path, Some("flange"), 512).unwrap();
     let render_ms = t_r.elapsed().as_secs_f64() * 1000.0;
@@ -569,7 +571,8 @@ fn test_pipe_loft_thread_creased_subsurf_and_3mf_export() {
     );
 
     // 5. Pure-Rust 3MF export (valid ZIP OPC container with 3D/3dmodel.model)
-    let path_3mf = std::env::temp_dir().join("sculta_bolt_test.3mf");
+    let out_dir = common::ExportDir::new();
+    let path_3mf = out_dir.join("sculta_bolt_test.3mf");
     sculta_core::export::export_mesh(&bolt, &path_3mf).unwrap();
     let bytes = std::fs::read(&path_3mf).unwrap();
     assert_eq!(
@@ -609,7 +612,8 @@ fn test_step_blueprint_svg_sweep_and_text3d() {
     );
 
     // 3. ISO 10303-21 STEP AP214 export
-    let step_path = std::env::temp_dir().join("sculta_sweep_test.step");
+    let out_dir = common::ExportDir::new();
+    let step_path = out_dir.join("sculta_sweep_test.step");
     sculta_core::export::export_mesh(&sw, &step_path).unwrap();
     let step_txt = std::fs::read_to_string(&step_path).unwrap();
     assert!(step_txt.starts_with("ISO-10303-21;"));
@@ -620,7 +624,7 @@ fn test_step_blueprint_svg_sweep_and_text3d() {
     );
 
     // 4. Vector SVG Engineering Blueprint export
-    let svg_path = std::env::temp_dir().join("sculta_sweep_blueprint.svg");
+    let svg_path = out_dir.join("sculta_sweep_blueprint.svg");
     sculta_core::render::write_blueprint_svg(&sw, "L_RAIL", &svg_path).unwrap();
     let svg_txt = std::fs::read_to_string(&svg_path).unwrap();
     assert!(

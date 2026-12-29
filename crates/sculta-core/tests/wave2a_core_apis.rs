@@ -1,3 +1,5 @@
+mod common;
+
 use sculta_core::{
     boolean::{boolean_op_with_corner_map, boolean_op_with_uvs, BoolOp, BooleanSource},
     export::{write_glb_bytes, write_step_bytes},
@@ -261,7 +263,8 @@ fn issue_836_hlr_step_and_inplace_boolean_smoke() {
     assert!(step.contains("CLOSED_SHELL"));
     assert!(step.contains("ADVANCED_FACE"));
 
-    let svg_path = std::env::temp_dir().join("sculta_issue_836_smoke.svg");
+    let out_dir = common::ExportDir::new();
+    let svg_path = out_dir.join("sculta_issue_836_smoke.svg");
     write_blueprint_svg_with_options(
         &plate,
         "plate",
@@ -271,7 +274,6 @@ fn issue_836_hlr_step_and_inplace_boolean_smoke() {
     )
     .expect("SVG export");
     let svg = std::fs::read_to_string(&svg_path).expect("read svg");
-    let _ = std::fs::remove_file(&svg_path);
     assert!(svg.contains("<svg"));
     assert!(svg.contains("</svg>"));
 }

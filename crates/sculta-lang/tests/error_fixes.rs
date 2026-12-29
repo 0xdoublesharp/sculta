@@ -170,7 +170,9 @@ fn issue_902_repair_verifies_hints_without_filesystem_imports() {
     assert!(s.part_names().is_empty(), "real scene must stay clean");
 
     // Even when a real file exists on disk, speculative hint verification must not read it.
-    let tmp = std::env::temp_dir().join("sculta_issue_902_probe.obj");
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::create_dir_all(dir).unwrap();
+    let tmp = dir.join(format!("sculta_issue_902_{}.obj", std::process::id()));
     std::fs::write(&tmp, "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
     let script = format!(
         "part = cube(1,2,3)\nother = load(\"{}\")",
