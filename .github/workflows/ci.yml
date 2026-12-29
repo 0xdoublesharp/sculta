@@ -29,7 +29,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/cargo-cache
       - name: Run Rust workspace test suite
         run: >
           cargo test --locked --no-fail-fast --profile ci
@@ -47,7 +47,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/cargo-cache
       - name: Install Binaryen (wasm-opt)
         run: sudo apt-get update && sudo apt-get install -y binaryen
       - name: Build WASM and run npm smoke tests
@@ -69,7 +69,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/cargo-cache
       - uses: astral-sh/setup-uv@v5
       - name: Build release sculta CLI
         run: cargo build --locked --release -p sculta-cli -p sculta-mcp

@@ -1,0 +1,32 @@
+name: Cache compiled Cargo targets
+description: Reuse build output only for identical Rust sources and toolchains
+runs:
+  using: composite
+  steps:
+    - id: inputs
+      shell: bash
+      run: |
+        set -eo pipefail
+        # Include non-Rust inputs used by include_str! and the JPEG build script.
+        paths=(Cargo.toml Cargo.lock .cargo rust-toolchain rust-toolchain.toml crates grammar docs/reference/cli.md)
+        digest=$({
+          rustc -vV
+          cargo -V
+          git ls-tree -r HEAD -- "${paths[@]}"
+        } | git hash-object --stdin)
+        echo "digest=$digest" >> "$GITHUB_OUTPUT"
+        git ls-files -z -- "${paths[@]}" > "$RUNNER_TEMP/cargo-inputs"
+    - uses: actions/cache@v4
+      id: cache
+      with:
+        key: cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ steps.inputs.outputs.digest }}
+        path: |
+          ~/.cargo/registry
+          target
+    - name: Restore Cargo freshness for identical inputs
+      if: steps.cache.outputs.cache-hit == 'true'
+      shell: bash
+      run: |
+        # Checkout dates every file newer than the restored build. Only normalize
+        # the files in the exact tree digest. Cargo still checks its fingerprints.
+        xargs -0 touch -h -d @946684800 -- < "$RUNNER_TEMP/cargo-inputs"
