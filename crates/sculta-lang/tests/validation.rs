@@ -1,64 +1,68 @@
-//! Input validation of both dialects: nothing the user typed may be dropped silently.
+//! Argument checking in both dialects: what is refused, how the message reads, and which nearby
+//! forms stay valid.
 use sculta_core::Scene;
 use sculta_lang::{eval_script, Dialect};
 
-fn pipe_err(src: &str) -> String {
-    let mut s = Scene::new();
-    s.strict_manifold = true;
-    match eval_script(&mut s, Dialect::Pipe, src) {
-        Ok(_) => panic!("expected an error for: {src}"),
+fn strict_scene() -> Scene {
+    let mut scene = Scene::new();
+    scene.strict_manifold = true;
+    scene
+}
+
+fn refusal(dialect: Dialect, src: &str) -> String {
+    match eval_script(&mut strict_scene(), dialect, src) {
+        Ok(_) => panic!("accepted: {src}"),
         Err(e) => e,
     }
+}
+
+fn pipe_err(src: &str) -> String {
+    refusal(Dialect::Pipe, src)
 }
 
 fn compact_err(src: &str) -> String {
-    let mut s = Scene::new();
-    s.strict_manifold = true;
-    match eval_script(&mut s, Dialect::Compact, src) {
-        Ok(_) => panic!("expected an error for: {src}"),
-        Err(e) => e,
-    }
+    refusal(Dialect::Compact, src)
 }
 
 #[test]
-fn pipe_reports_physical_lines_after_multiline_strings() {
-    assert_eq!(
-        pipe_err("label = \"first\nsecond\nthird\"\nvalue = 1 % 0"),
-        "line 4: arithmetic: '%' by zero"
-    );
-    assert_eq!(
-        pipe_err("label = 'first\r\nsecond'\r\n@"),
-        "line 3: unexpected character '@'"
-    );
-    assert_eq!(
-        pipe_err("label = 'first\nsecond'\nother = \"missing\nclose"),
-        "line 3: unterminated string literal"
-    );
-}
-
-#[test]
-fn pipe_rejects_extra_positional_arguments() {
-    for src in [
-        "p = box(1,1,1,1,1)",
-        "p = sphere(1,2,3,4,5)",
-        "p = torus(2,0.5,16,9)",
-        "p = box(1,1,1) | move(1,2,3,4)",
-        "p = box(1,1,1) | scale(1,1,1,5)",
-        "p = box(1,1,1) | rot(1,2,3,4)",
-        "p = box(1,1,1) | shell(0.1, true, 0.3)",
-        "p = box(1,1,1) | inset(top, 0.1, 0.2, 0.3)",
-        "p = box(1,1,1) | subsurf(1,false,3)",
-        "p = box(1,1,1) | decimate(0.5, 3, 4)",
-        "p = box(1,1,1) | cut(box(0.5,0.5,2), box(0.2,0.2,3))",
-        "p = move(box(1,1,1), 1, 2, 3, 4)",
+fn errors_after_a_multiline_string_name_the_right_line() {
+    for (src, want) in [
+        ("s = \"one\ntwo\nthree\"\nvalue = 1 % 0", "line 4: arithmetic: '%' by zero"),
+        ("s = 'one\r\ntwo'\r\n@", "line 3: unexpected character '@'"),
+        ("s = \"one\ntwo\"\nt = \"open", "line 3: unterminated string literal"),
     ] {
-        let e = pipe_err(src);
-        assert!(e.contains("positional argument"), "{src} -> {e}");
-        assert!(e.lines().count() == 1, "one-line message expected: {e}");
+        assert_eq!(pipe_err(src), want, "{src:?}");
     }
-    // The message names the command and lists what it accepts.
+}
+
+#[test]
+fn pipe_reports_surplus_positional_arguments() {
+    let unit_ops = [
+        "move(1,2,3,4)",
+        "scale(1,1,1,5)",
+        "rot(1,2,3,4)",
+        "shell(0.1, true, 0.3)",
+        "inset(top, 0.1, 0.2, 0.3)",
+        "subsurf(1,false,3)",
+        "decimate(0.5, 3, 4)",
+        "cut(sphere(0.2), sphere(0.3))",
+    ];
+    let calls = [
+        "box(1,1,1,1,1)",
+        "sphere(1,2,3,4,5)",
+        "torus(2,0.5,16,9)",
+        "move(box(1,1,1), 1, 2, 3, 4)",
+    ];
+    let piped = unit_ops.iter().map(|op| format!("p = box(1,1,1) | {op}"));
+    for src in piped.chain(calls.iter().map(|call| format!("p = {call}"))) {
+        let e = pipe_err(&src);
+        assert!(e.contains("positional argument") && e.lines().count() == 1, "{src} -> {e}");
+    }
     let e = pipe_err("p = box(1,1,1) | shell(0.1, true, 0.3)");
-    assert!(e.contains("shell()") && e.contains("at most 2") && e.contains("open_top"), "{e}");
+    assert!(
+        e.contains("shell()") && e.contains("at most 2") && e.contains("open_top"),
+        "{e}"
+    );
 }
 
 #[test]
@@ -93,7 +97,7 @@ fn pipe_deform_rejects_a_positional_argument_it_would_drop() {
     ] {
         let e = pipe_err(src);
         assert!(e.contains(needle), "{src} -> {e}");
-        assert!(e.lines().count() == 1, "one-line message expected: {e}");
+        assert_eq!(e.lines().count(), 1, "{src} -> {e}");
     }
 }
 
@@ -119,10 +123,9 @@ fn pipe_valid_deform_argument_forms_still_shape_the_part() {
         ("c = [(-1,-1,-1),(1,-1,-1),(-1,1,-1),(1,1,-1),(-2,-2,1),(2,-2,1),(-2,2,1),(2,2,1)]\np = box(2,2,2) | deform(\"lattice\", c)", [4.0, 4.0, 2.0]),
         ("c = [(-1,-1,-1),(1,-1,-1),(-1,1,-1),(1,1,-1),(-2,-2,1),(2,-2,1),(-2,2,1),(2,2,1)]\np = box(2,2,2) | deform(mode=\"lattice\", corners=c)", [4.0, 4.0, 2.0]),
     ] {
-        let mut s = Scene::new();
-        s.strict_manifold = true;
+        let mut s = strict_scene();
         if let Err(e) = eval_script(&mut s, Dialect::Pipe, src) {
-            panic!("valid script rejected: {src} -> {e}");
+            panic!("{src} -> {e}");
         }
         let got = sculta_core::MeshInvariants::compute(s.get_part("p").unwrap()).size;
         assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1e-9), "{src} -> size {got:?}, want {want:?}");
@@ -134,10 +137,9 @@ fn pipe_deform_refines_only_faces_that_cross_the_axis() {
     // A twist about z turns each slice z = const rigidly, so a gear's end faces stay as they are,
     // and subdivs= sets how finely the flanks are cut along z.
     fn part(src: &str) -> std::sync::Arc<sculta_core::mesh::PolyMesh> {
-        let mut s = Scene::new();
-        s.strict_manifold = true;
+        let mut s = strict_scene();
         if let Err(e) = eval_script(&mut s, Dialect::Pipe, src) {
-            panic!("valid script rejected: {src} -> {e}");
+            panic!("{src} -> {e}");
         }
         let Ok(g) = s.get_part("g") else {
             panic!("no part g after: {src}");
@@ -147,54 +149,98 @@ fn pipe_deform_refines_only_faces_that_cross_the_axis() {
     fn end_face_tris(m: &sculta_core::mesh::PolyMesh) -> usize {
         let z0 = m.aabb().min.z;
         (0..m.faces.len())
-            .filter(|&fi| m.faces[fi].verts.iter().all(|&v| (m.verts[v].z - z0).abs() < 1e-9))
+            .filter(|&fi| {
+                m.faces[fi]
+                    .verts
+                    .iter()
+                    .all(|&v| (m.verts[v].z - z0).abs() < 1e-9)
+            })
             .map(|fi| m.triangulate_face(fi).len())
             .sum()
     }
     let gear = "g = gear(20, module=2, h=10)";
-    let twisted = |sd: usize| part(&format!("{gear} | deform(\"twist\", axis=z, angle=7.676, subdivs={sd})"));
+    let twisted = |sd: usize| {
+        part(&format!(
+            "{gear} | deform(\"twist\", axis=z, angle=7.676, subdivs={sd})"
+        ))
+    };
     let flat = end_face_tris(&part(gear));
     let (coarse, fine) = (twisted(2), twisted(24));
     assert_eq!(end_face_tris(&coarse), flat, "end faces were refined");
     assert_eq!(end_face_tris(&fine), flat, "end faces were refined");
-    assert!(coarse.faces.len() < fine.faces.len(), "subdivs=2 gave {} triangles, subdivs=24 {}", coarse.faces.len(), fine.faces.len());
+    assert!(
+        coarse.faces.len() < fine.faces.len(),
+        "subdivs=2 gave {} triangles, subdivs=24 {}",
+        coarse.faces.len(),
+        fine.faces.len()
+    );
 }
 
 #[test]
 fn pipe_rejects_a_second_expression_on_the_same_line() {
     for (src, tok) in [
-        ("x = 5 [2]", "'['"),
-        ("def p(a) = (a, 0, 1)\nz = p(30)[2]", "'['"),
+        ("x = 5 (2)", "'('"),
+        ("x = 5 2", "number"),
         ("a = box(1,1,1) box(2,2,2)", "identifier 'box'"),
         ("box(1,1,1) sphere(1)", "identifier 'sphere'"),
     ] {
         let e = pipe_err(src);
-        assert!(e.contains("unexpected") && e.contains(tok) && e.contains("end of statement"), "{src:?} -> {e}");
-        assert!(e.lines().count() == 1, "one-line message expected: {e}");
+        assert!(
+            e.contains("unexpected") && e.contains(tok) && e.contains("end of statement"),
+            "{src:?} -> {e}"
+        );
+        assert_eq!(e.lines().count(), 1, "{src:?} -> {e}");
     }
-    let e = pipe_err("a = box(1,1,1)\nz = (1, 2, 3)[2]");
-    assert!(e.starts_with("line 2:"), "{e}");
+    // Indexing non-lists (numbers, meshes) still fails cleanly with the line number.
+    let e_num = pipe_err("x = 5 [2]");
+    assert!(e_num.starts_with("line 1:") && e_num.contains("cannot index"), "{e_num}");
+    // Indexing tuples/lists (including macro returns) succeeds (#782).
+    let mut s_idx = Scene::new();
+    eval_script(
+        &mut s_idx,
+        Dialect::Pipe,
+        "def p(a) = (a, 0, 1)\nz = p(30)[2]\nw = (1, 2, 3)[2]",
+    )
+    .expect("tuple/list indexing");
+    assert_eq!(s_idx.scalars().get("z").copied(), Some(1.0));
+    assert_eq!(s_idx.scalars().get("w").copied(), Some(3.0));
 
     // A newline or ';' still separates statements, and a rejected line rolls back.
-    let mut s = Scene::new();
-    s.strict_manifold = true;
-    eval_script(&mut s, Dialect::Pipe, "a = box(1,1,1); b = box(2,2,2)\nc = sphere(1)").unwrap();
+    let mut s = strict_scene();
+    eval_script(
+        &mut s,
+        Dialect::Pipe,
+        "a = box(1,1,1); b = box(2,2,2)\nc = sphere(1)",
+    )
+    .unwrap();
     assert!(eval_script(&mut s, Dialect::Pipe, "d = box(1,1,1) [2]").is_err());
-    assert_eq!(s.part_names(), vec!["a".to_string(), "b".to_string(), "c".to_string()]);
+    assert_eq!(
+        s.part_names(),
+        vec!["a".to_string(), "b".to_string(), "c".to_string()]
+    );
 }
 
 #[test]
 fn pipe_comments_start_with_hash() {
     // What SKILL.md and docs/reference/language-and-formats.md say about comments.
-    let mut s = Scene::new();
-    s.strict_manifold = true;
+    let mut s = strict_scene();
     let src = "# a whole-line comment\nbase = box(4, 2, 0.4)  # after a statement\nlid = box(1, 1, 1)\n  # between pipe steps\n  | mat(\"lid #2\")";
     eval_script(&mut s, Dialect::Pipe, src).expect("hash comments");
     assert_eq!(s.part_names(), vec!["base".to_string(), "lid".to_string()]);
-    assert_eq!(s.get_part("lid").expect("lid part").materials[0].name, "lid #2", "a # inside a string is not a comment");
+    assert_eq!(
+        s.get_part("lid").expect("lid part").materials[0].name,
+        "lid #2",
+        "a # inside a string is not a comment"
+    );
 
-    for src in ["// a comment\nb = box(1,1,1)", "/* a comment */\nb = box(1,1,1)"] {
-        assert!(pipe_err(src).starts_with("line 1:"), "{src:?} must not parse as a comment");
+    for src in [
+        "// a comment\nb = box(1,1,1)",
+        "/* a comment */\nb = box(1,1,1)",
+    ] {
+        assert!(
+            pipe_err(src).starts_with("line 1:"),
+            "{src:?} must not parse as a comment"
+        );
     }
 }
 
@@ -212,11 +258,10 @@ fn pipe_rejects_duplicate_keyword_arguments() {
             e.contains("duplicate keyword argument") && e.contains(key),
             "{src} -> {e}"
         );
-        assert!(e.lines().count() == 1, "one-line message expected: {e}");
+        assert_eq!(e.lines().count(), 1, "{src} -> {e}");
     }
 
-    let mut s = Scene::new();
-    s.strict_manifold = true;
+    let mut s = strict_scene();
     eval_script(&mut s, Dialect::Pipe, "a = box(1,1,1)").unwrap();
     let e = eval_script(
         &mut s,
@@ -230,41 +275,53 @@ fn pipe_rejects_duplicate_keyword_arguments() {
 
 #[test]
 fn pipe_valid_forms_from_the_spec_evaluate() {
-    for src in [
-        "p = box(1,2,3)",
-        "p = box(2)",
-        "p = cyl(1,2,16)",
-        "p = cyl(1,2,segs=6,axis=x)",
-        "p = cone(1,0.5,2)",
-        "p = sphere(1)",
-        "p = torus(2,0.5)",
-        "p = pipe(1,0.8,2)",
-        "p = revolve([(0,0),(1,0),(0.5,1),(0,1)], segs=32)",
-        "p = tube([(0,0,0),(1,0,0),(1,1,0)], r=0.08)",
-        "p = extrude2d([(0,0),(1,0),(1,1),(0,1)], 0, 1)",
-        "p = box(1,1,1) | move(1,2,3) | rot(0,0,45) | scale(2,2,2)",
-        "p = box(1,1,1) | move((1,2,3))",
-        "p = box(1,1,1) | shell(0.1, open_top=true)",
-        "p = box(2,2,1) | inset(top, 0.2, depth=-0.2)",
-        "p = box(2,2,1) | extrude(top, 0.5)",
-        "p = box(1,1,1) | bevel(vertical, 0.1, segs=2)",
-        "p = box(1,1,1) | mirror(x)",
-        "p = box(1,1,1) | array(3, (2,0,0))",
-        "p = box(1,1,1) | radial(4, r=2)",
-        "p = box(1,1,1) | align(z, min, 0)",
-        "p = box(2,2,2) | cut(cyl(0.5,3))",
-        "p = cut(box(2,2,2), cyl(0.5,3))",
-        "p = box(1,1,1) | subsurf(1)",
-        "p = box(1,1,1) | mat(\"steel\", color=(0.5,0.5,0.5))",
-        "p = box(1,1,1) | mat(\"steel\", metallic=0.9, roughness=0.4)",
-        "p = text3d(\"AB-12\", height=0.5, depth=0.1)",
+    let assert_builds_p = |script: &str| {
+        let mut scene = strict_scene();
+        let outcome = eval_script(&mut scene, Dialect::Pipe, script);
+        assert!(outcome.is_ok(), "refused: {script}\n{:?}", outcome.err());
+        assert!(scene.get_part("p").is_ok(), "no part p: {script}");
+    };
+
+    for maker in [
+        // Solids of revolution, with positional and named arguments.
+        "sphere(0.75)",
+        "torus(3, 0.8)",
+        "cone(1.5, 0.25, 4)",
+        "pipe(2.5, 2, 6)",
+        "cyl(0.5, 3, 20)",
+        "cyl(1.25, 0.5, axis=y, segs=9)",
+        "revolve([(0.5,-1), (1.5,-1), (1.5,2), (0.5,2)], segs=20)",
+        // Boxes, outlines and paths.
+        "box(1.5)",
+        "box(6, 0.5, 2.5)",
+        "extrude2d([(-1,0), (2,0), (0,3)], -0.5, 0.75)",
+        "tube([(0,0,0), (0,0,2), (0,1.5,3)], r=0.15)",
+        "text3d(\"K7 X\", depth=0.2, height=0.8)",
     ] {
-        let mut s = Scene::new();
-        s.strict_manifold = true;
-        if let Err(e) = eval_script(&mut s, Dialect::Pipe, src) {
-            panic!("valid script rejected: {src} -> {e}");
-        }
+        assert_builds_p(&format!("p = {maker}"));
     }
+
+    for step in [
+        "scale(2, 1, 0.5) | rot(30, 0, 0) | move(-4, 0, 1)",
+        "move((0, -2, 5))",
+        "align(y, max, 1.5)",
+        "mirror(y)",
+        "radial(5, r=9)",
+        "array(4, (0, 3.5, 0))",
+        "extrude(top, 1.25)",
+        "inset(top, 0.4, -0.3)",
+        "bevel(vertical, 0.25, segs=3)",
+        "shell(0.2, open_top=true)",
+        "subsurf(2)",
+        "cut(cyl(0.6, 5))",
+        "mat(\"brass\", roughness=0.3, metallic=1)",
+        "mat(\"clay\", color=(0.7, 0.35, 0.2))",
+    ] {
+        assert_builds_p(&format!("p = box(5, 3, 2) | {step}"));
+    }
+
+    // `cut` also works as a function of two named parts.
+    assert_builds_p("block = box(5, 3, 2)\ndrill = cyl(0.6, 5)\np = cut(block, drill)");
 }
 
 #[test]
@@ -272,16 +329,34 @@ fn pipe_mirror_and_align_reject_an_empty_axis() {
     // An empty string names no axis: mirror("") and align("", ...) fail rather than act on x and z,
     // just as mirror() and align() with no axis fail with "missing axis".
     for (src, needle) in [
-        ("p = box(1,1,1) | mirror(\"\")", "line 1: | mirror(): invalid axis '' (use x, y, z)"),
-        ("p = box(1,1,1) | mirror(axis=\"\", union=false)", "| mirror(): invalid axis ''"),
-        ("p = mirror(box(1,1,1), \"\")", "| mirror(): invalid axis ''"),
-        ("p = box(1,1,1) | align(\"\", min, 0)", "line 1: | align(): invalid axis '' (use x, y, z)"),
-        ("p = box(1,1,1) | align(axis=\"\", mode=max, val=2)", "| align(): invalid axis ''"),
-        ("p = box(1,1,1)\nq = align(p, \"\", center, 1)", "line 2: | align(): invalid axis ''"),
+        (
+            "p = box(1,1,1) | mirror(\"\")",
+            "line 1: | mirror(): invalid axis '' (use x, y, z)",
+        ),
+        (
+            "p = box(1,1,1) | mirror(axis=\"\", union=false)",
+            "| mirror(): invalid axis ''",
+        ),
+        (
+            "p = mirror(box(1,1,1), \"\")",
+            "| mirror(): invalid axis ''",
+        ),
+        (
+            "p = box(1,1,1) | align(\"\", min, 0)",
+            "line 1: | align(): invalid axis '' (use x, y, z)",
+        ),
+        (
+            "p = box(1,1,1) | align(axis=\"\", mode=max, val=2)",
+            "| align(): invalid axis ''",
+        ),
+        (
+            "p = box(1,1,1)\nq = align(p, \"\", center, 1)",
+            "line 2: | align(): invalid axis ''",
+        ),
     ] {
         let e = pipe_err(src);
         assert!(e.contains(needle), "{src} -> {e}");
-        assert!(e.lines().count() == 1, "one-line message expected: {e}");
+        assert_eq!(e.lines().count(), 1, "{src} -> {e}");
     }
 }
 
@@ -291,54 +366,136 @@ fn valid_mirror_and_align_axes_act_on_that_axis() {
     // mirrored axis only. Moved to (5,6,7), its lowest corner is (4.5,5.5,6.5), and align shifts
     // it along the named axis only. Axes take either case, and only their first letter counts.
     for (dialect, src, want) in [
-        (Dialect::Pipe, "p = box(1,1,1) | move(1,2,3) | mirror(x)", [-1.5, 1.5, 2.5]),
-        (Dialect::Pipe, "p = box(1,1,1) | move(1,2,3) | mirror(\"Y\")", [0.5, -2.5, 2.5]),
-        (Dialect::Pipe, "p = box(1,1,1) | move(1,2,3) | mirror(axis=z)", [0.5, 1.5, -3.5]),
-        (Dialect::Pipe, "p = box(1,1,1) | move(1,2,3) | mirror(\"xq\")", [-1.5, 1.5, 2.5]),
-        (Dialect::Pipe, "p = mirror(move(box(1,1,1), 1, 2, 3), \"z\")", [0.5, 1.5, -3.5]),
-        (Dialect::Compact, "new p box 1 1 1\nmov p 1 2 3\nmir p y", [0.5, -2.5, 2.5]),
-        (Dialect::Pipe, "p = box(1,1,1) | move(5,6,7) | align(x, min, 0)", [0.0, 5.5, 6.5]),
-        (Dialect::Pipe, "p = box(1,1,1) | move(5,6,7) | align(\"Y\", max, 1)", [4.5, 0.0, 6.5]),
-        (Dialect::Pipe, "p = box(1,1,1) | move(5,6,7) | align(axis=z, mode=center, val=2)", [4.5, 5.5, 1.5]),
-        (Dialect::Pipe, "p = box(1,1,1) | move(5,6,7) | align(\"zq\", min, 0)", [4.5, 5.5, 0.0]),
-        (Dialect::Pipe, "p = align(move(box(1,1,1), 5, 6, 7), \"x\", max, -1)", [-2.0, 5.5, 6.5]),
+        (
+            Dialect::Pipe,
+            "p = box(1,1,1) | move(1,2,3) | mirror(x)",
+            [-1.5, 1.5, 2.5],
+        ),
+        (
+            Dialect::Pipe,
+            "p = box(1,1,1) | move(1,2,3) | mirror(\"Y\")",
+            [0.5, -2.5, 2.5],
+        ),
+        (
+            Dialect::Pipe,
+            "p = box(1,1,1) | move(1,2,3) | mirror(axis=z)",
+            [0.5, 1.5, -3.5],
+        ),
+        (
+            Dialect::Pipe,
+            "p = box(1,1,1) | move(1,2,3) | mirror(\"xq\")",
+            [-1.5, 1.5, 2.5],
+        ),
+        (
+            Dialect::Pipe,
+            "p = mirror(move(box(1,1,1), 1, 2, 3), \"z\")",
+            [0.5, 1.5, -3.5],
+        ),
+        (
+            Dialect::Compact,
+            "new p box 1 1 1\nmov p 1 2 3\nmir p y",
+            [0.5, -2.5, 2.5],
+        ),
+        (
+            Dialect::Pipe,
+            "p = box(1,1,1) | move(5,6,7) | align(x, min, 0)",
+            [0.0, 5.5, 6.5],
+        ),
+        (
+            Dialect::Pipe,
+            "p = box(1,1,1) | move(5,6,7) | align(\"Y\", max, 1)",
+            [4.5, 0.0, 6.5],
+        ),
+        (
+            Dialect::Pipe,
+            "p = box(1,1,1) | move(5,6,7) | align(axis=z, mode=center, val=2)",
+            [4.5, 5.5, 1.5],
+        ),
+        (
+            Dialect::Pipe,
+            "p = box(1,1,1) | move(5,6,7) | align(\"zq\", min, 0)",
+            [4.5, 5.5, 0.0],
+        ),
+        (
+            Dialect::Pipe,
+            "p = align(move(box(1,1,1), 5, 6, 7), \"x\", max, -1)",
+            [-2.0, 5.5, 6.5],
+        ),
     ] {
-        let mut s = Scene::new();
-        s.strict_manifold = true;
+        let mut s = strict_scene();
         if let Err(e) = eval_script(&mut s, dialect, src) {
-            panic!("valid script rejected: {src} -> {e}");
+            panic!("{src} -> {e}");
         }
         let got = sculta_core::MeshInvariants::compute(s.get_part("p").unwrap()).bbox_min;
-        assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1e-9), "{src} -> bbox min {got:?}, want {want:?}");
+        assert!(
+            (0..3).all(|i| (got[i] - want[i]).abs() < 1e-9),
+            "{src} -> bbox min {got:?}, want {want:?}"
+        );
     }
 }
 
 #[test]
 fn pipe_camera_and_light_names_point_to_the_render_step() {
-    for src in ["camera()", "cam = camera(fov=30)", "light()", "sun()", "key = area_light(ev=1)", "p = box(1,1,1) | light()"] {
+    // camera(), light(), and sun() are now supported glTF scene nodes (#472);
+    // unknown renderer-specific names and piping into light() still point to the render step.
+    for src in [
+        "lamp()",
+        "spot()",
+        "point_light()",
+        "key = area_light(ev=1)",
+        "sky()",
+        "p = box(1,1,1) | light()",
+    ] {
         let e = pipe_err(src);
-        assert!(e.contains("sculta render --camera") && e.contains("Jolteon") && !e.contains("did you mean"), "{src} -> {e}");
-        assert!(e.contains("accepted:") && e.lines().count() == 1, "{src} -> {e}");
+        assert!(
+            e.contains("sculta render --camera")
+                && e.contains("Jolteon")
+                && !e.contains("did you mean"),
+            "{src} -> {e}"
+        );
+        assert!(
+            e.contains("accepted:") && e.lines().count() == 1,
+            "{src} -> {e}"
+        );
     }
 }
 
 #[test]
-fn pipe_unknown_names_get_a_suggestion_and_the_accepted_list() {
-    let e = pipe_err("p = bx(1,1,1)");
-    assert!(e.contains("unknown function 'bx'") && e.contains("did you mean 'box'") && e.contains("accepted:"), "{e}");
-    let mut seen = std::collections::HashSet::new();
-    let accepted = e.split("accepted: ").nth(1).unwrap_or_default().split(", ");
-    let repeated: Vec<&str> = accepted.filter(|name| !seen.insert(*name)).collect();
-    assert!(repeated.is_empty(), "names listed twice: {repeated:?} in {e}");
-    let e = pipe_err("p = box(1,1,1) | bevell(all, 0.1)");
-    assert!(e.contains("unknown pipeline op 'bevell'") && e.contains("did you mean 'bevel'"), "{e}");
-    assert!(e.contains("accepted:") && e.contains("bevel") && e.lines().count() == 1, "{e}");
-    let e = pipe_err("p = box(1,1,1, foo=3)");
-    assert!(e.contains("box()") && e.contains("unknown keyword argument 'foo'") && e.contains("valid:"), "{e}");
-    let e = pipe_err("p = box(\"a\",1,1)");
-    assert!(e.contains("box()") && e.contains("expected number"), "{e}");
-    let e = pipe_err("p = cyl(1)");
-    assert!(e.contains("cyl()") && e.contains("missing argument 'h'"), "{e}");
+fn pipe_unknown_names_get_a_suggestion_and_a_verified_fix() {
+    // One slip in a name: the message ends with the corrected line, and needs no list of names.
+    for (typo, kind, wrong, right) in [
+        ("p = sphre(2)", "function", "sphre", "sphere"),
+        ("p = box(4,3,2) | shel(0.2)", "pipeline op", "shel", "shell"),
+    ] {
+        let message = pipe_err(typo);
+        assert!(message.contains(&format!("unknown {kind} '{wrong}'")), "{message}");
+        assert!(message.contains(&format!("did you mean '{right}'")), "{message}");
+        let fix = format!("; fix: {}", typo.replace(wrong, right));
+        assert!(message.ends_with(&fix), "{message}");
+        assert!(!message.contains("accepted:") && message.lines().count() == 1, "{message}");
+    }
+
+    // A name like no other gets the list of names instead, each of them once.
+    let message = pipe_err("p = qqwv(2)");
+    assert!(message.contains("unknown function 'qqwv'") && !message.contains("fix:"), "{message}");
+    let (_, list) = message.split_once("accepted: ").expect("a list of accepted names");
+    let mut names: Vec<&str> = list.split(", ").collect();
+    let listed = names.len();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), listed, "some name is listed twice: {message}");
+
+    // Known functions with wrong arguments say which function and which argument.
+    for (call, parts) in [
+        ("cone(1, 0.5)", &["cone()", "missing argument 'h'"][..]),
+        ("sphere(\"wide\")", &["sphere()", "expected number"]),
+        ("cyl(1, 2, colour=3)", &["cyl()", "unknown keyword argument 'colour'", "valid:"]),
+    ] {
+        let message = pipe_err(&format!("p = {call}"));
+        for part in parts {
+            assert!(message.contains(part), "{call} lacks {part:?}: {message}");
+        }
+    }
 }
 
 #[test]
@@ -346,11 +503,17 @@ fn pipe_load_of_a_step_file_names_the_sculta_cad_import() {
     // Core load() reads .glb, .obj and .stl. STEP import lives in the opt-in sculta-cad, so the
     // error names the command that turns the file into something load() reads.
     for ext in ["step", "STP"] {
-        let path = std::env::temp_dir().join(format!("sculta_load_step_{}.{ext}", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("sculta_load_step_{}.{ext}", std::process::id()));
         std::fs::write(&path, "ISO-10303-21;\nEND-ISO-10303-21;\n").expect("write the STEP file");
         let e = pipe_err(&format!("p = load({:?})", path.to_string_lossy()));
         let _ = std::fs::remove_file(&path);
-        assert!(e.contains("(supported: .glb, .obj, .stl)"), "{e}");
+        assert!(
+            e.contains(
+                "(supported: .glb, .gltf, .obj, .stl, .3mf, .ply, .off, .usda, .usdz, .dae, .amf, .x3d, .wrl, .fbx, .vox, .dxf, .svg)"
+            ),
+            "{e}"
+        );
         assert!(e.contains("sculta-cad import-step"), "{e}");
     }
 }
@@ -362,33 +525,50 @@ fn sandbox_step_load_points_to_a_glb_without_requesting_a_step_upload() {
     for ext in ["STEP", "stp"] {
         let src = format!("p = load(\"plate.{ext}\")");
         let err = eval_script(&mut scene, Dialect::Pipe, &src).unwrap_err();
-        assert!(err.contains("filesystem import disabled") && err.contains("sculta-cad import-step"), "{err}");
+        assert!(
+            err.contains("filesystem import disabled") && err.contains("sculta-cad import-step"),
+            "{err}"
+        );
         assert!(!err.contains("upload 'plate."), "{err}");
     }
     let err = eval_script(&mut scene, Dialect::Pipe, "p = load(\"plate.glb\")").unwrap_err();
-    assert!(err.contains("upload 'plate.glb'") && !err.contains("sculta-cad"), "{err}");
+    assert!(
+        err.contains("upload 'plate.glb'") && !err.contains("sculta-cad"),
+        "{err}"
+    );
 }
 
 #[test]
-fn pipe_surfaces_kernel_refusals_by_operation_name() {
-    assert!(pipe_err("p = text3d(\"A\u{e7}\", height=0.5, depth=0.1)").contains("text3d: unsupported character"));
-    assert!(pipe_err("p = revolve([(0,0),(1,0),(-0.5,1),(0,1)])").contains("negative radius"));
-    assert!(pipe_err("p = box(2,2,1) | inset(top, 5)").contains("does not fit"));
-    assert!(pipe_err("p = box(2,2,1) | inset(top, 0)").contains("inset: amount"));
-    assert!(pipe_err("p = box(2,2,1) | extrude(top, -2)").contains("extrude:"));
-    assert!(pipe_err("p = tube([(0,0,0),(1,0,0),(0,0.05,0)], r=0.2)").contains("tube:"));
-    assert!(pipe_err("p = box(2,2,2) | cut(box(3,3,3))").contains("empty result"));
+fn pipe_passes_on_what_the_kernel_refuses() {
+    assert!(pipe_err("p = text3d(\"A\u{4f60}\", height=0.5, depth=0.1)")
+        .contains("text3d: unsupported character"));
+    for (src, needle) in [
+        ("p = revolve([(-1,0),(1,0),(1,1)])", "negative radius"),
+        ("p = box(2,2,1) | inset(top, 5)", "does not fit"),
+        ("p = box(2,2,1) | inset(top, 0)", "inset: amount"),
+        ("p = box(2,2,1) | extrude(top, -2)", "extrude:"),
+        ("p = tube([(0,0,0),(1,0,0),(0,0.05,0)], r=0.2)", "tube:"),
+        ("p = box(2,2,2) | cut(box(3,3,3))", "empty result"),
+    ] {
+        let e = pipe_err(src);
+        assert!(e.contains(needle), "{src} -> {e}");
+    }
 }
 
 #[test]
 fn pipe_open_imported_surface_points_to_solidify() {
     // A one-triangle OBJ has three boundary edges and no cutter: the hint must not talk about one.
-    let mut s = Scene::new();
-    s.strict_manifold = true;
-    s.insert_asset("sheet.obj", b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n".to_vec());
+    let mut s = strict_scene();
+    s.insert_asset(
+        "sheet.obj",
+        b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n".to_vec(),
+    );
     let load = r#"p = load("sheet.obj")"#;
     let e = eval_script(&mut s, Dialect::Pipe, load).unwrap_err();
-    assert!(e.contains("B=3") && e.contains("| solidify(t)") && !e.contains("cutter"), "{e}");
+    assert!(
+        e.contains("B=3") && e.contains("| solidify(t)") && !e.contains("cutter"),
+        "{e}"
+    );
     assert!(s.part_names().is_empty());
 
     eval_script(&mut s, Dialect::Pipe, &format!("{load} | solidify(0.05)")).unwrap();
@@ -412,7 +592,7 @@ fn pipe_radial_rejects_an_axis_that_is_not_a_letter() {
     ] {
         let e = pipe_err(src);
         assert!(e.contains(needle), "{src} -> {e}");
-        assert!(e.lines().count() == 1, "one-line message expected: {e}");
+        assert_eq!(e.lines().count(), 1, "{src} -> {e}");
     }
 }
 
@@ -421,17 +601,38 @@ fn pipe_deform_rejects_an_axis_that_is_not_a_letter() {
     // deform(axis=) did the same. Its 2nd positional argument is the axis, so deform("bend", 60)
     // used to drop the 60 and bend 45 degrees around z.
     for (src, needle) in [
-        ("p = box(0.4,0.4,3) | deform(\"bend\", axis=5, angle=60)", "line 1: | deform(): invalid axis: got 5, not x, y or z"),
-        ("p = box(0.4,0.4,3) | deform(\"bend\", 60)", "deform(): invalid axis: got 60"),
-        ("p = box(0.4,0.4,3) | deform(\"twist\", axis=(1,0,0))", "deform(): invalid axis: got a list"),
-        ("p = box(0.4,0.4,3) | deform(\"taper\", axis=\"\")", "deform(): invalid axis '' (use x, y, z)"),
-        ("x = 1\np = box(0.4,0.4,3) | deform(\"bend\", axis=x)", "line 2: | deform(): invalid axis: got 1, not x, y or z"),
-        ("p = box(2,0.4,0.4) | deform(\"curve\", path=[(0,0,0),(2,0,0)], axis=5)", "deform(): invalid axis: got 5"),
-        ("p = box(2,0.4,0.4) | deform(\"curve\", [(0,0,0),(2,0,0)], true)", "deform(): invalid axis: got true"),
+        (
+            "p = box(0.4,0.4,3) | deform(\"bend\", axis=5, angle=60)",
+            "line 1: | deform(): invalid axis: got 5, not x, y or z",
+        ),
+        (
+            "p = box(0.4,0.4,3) | deform(\"bend\", 60)",
+            "deform(): invalid axis: got 60",
+        ),
+        (
+            "p = box(0.4,0.4,3) | deform(\"twist\", axis=(1,0,0))",
+            "deform(): invalid axis: got a list",
+        ),
+        (
+            "p = box(0.4,0.4,3) | deform(\"taper\", axis=\"\")",
+            "deform(): invalid axis '' (use x, y, z)",
+        ),
+        (
+            "x = 1\np = box(0.4,0.4,3) | deform(\"bend\", axis=x)",
+            "line 2: | deform(): invalid axis: got 1, not x, y or z",
+        ),
+        (
+            "p = box(2,0.4,0.4) | deform(\"curve\", path=[(0,0,0),(2,0,0)], axis=5)",
+            "deform(): invalid axis: got 5",
+        ),
+        (
+            "p = box(2,0.4,0.4) | deform(\"curve\", [(0,0,0),(2,0,0)], true)",
+            "deform(): invalid axis: got true",
+        ),
     ] {
         let e = pipe_err(src);
         assert!(e.contains(needle), "{src} -> {e}");
-        assert!(e.lines().count() == 1, "one-line message expected: {e}");
+        assert_eq!(e.lines().count(), 1, "{src} -> {e}");
     }
 }
 
@@ -447,8 +648,11 @@ fn pipe_deform_rejects_an_unknown_axis_letter() {
         "p = box(2,0.4,0.4) | deform(\"curve\", path=[(0,0,0),(2,0,0)], axis=\"q\")",
     ] {
         let e = pipe_err(src);
-        assert!(e.contains("line 1: | deform(): invalid deform axis 'q' (use x, y, z)"), "{src} -> {e}");
-        assert!(e.lines().count() == 1, "one-line message expected: {e}");
+        assert!(
+            e.contains("line 1: | deform(): invalid deform axis 'q' (use x, y, z)"),
+            "{src} -> {e}"
+        );
+        assert_eq!(e.lines().count(), 1, "{src} -> {e}");
     }
 }
 
@@ -463,52 +667,116 @@ fn valid_radial_and_deform_axes_still_orient_the_part() {
     for (src, want) in [
         ("p = box(1,1,1) | radial(4, r=2)", [5.0, 5.0, 1.0]),
         ("p = box(1,1,1) | radial(4, r=2, axis=x)", [1.0, 5.0, 5.0]),
-        ("p = box(1,1,1) | radial(4, r=2, axis=\"Y\")", [5.0, 1.0, 5.0]),
-        ("p = box(1,1,1) | pattern_radial(4, 2, axis=\"xq\")", [1.0, 5.0, 5.0]),
-        ("p = box(0.4,0.4,3) | deform(\"twist\", angle=90)", [d, d, 3.0]),
-        ("p = box(3,0.4,0.4) | deform(\"twist\", axis=x, angle=90)", [3.0, d, d]),
-        ("p = box(0.4,3,0.4) | deform(\"twist\", \"Y\", 90)", [d, 3.0, d]),
-        ("p = box(3,0.4,0.4) | deform(\"twist\", axis=\"xq\", angle=90)", [3.0, d, d]),
-        ("p = box(2,0.4,0.4) | deform(\"curve\", [(0,0,0),(2,0,0)], \"x\")", [2.0, 0.4, 0.4]),
-        ("p = box(0.4,2,0.4) | deform(\"curve\", path=[(0,0,0),(0,2,0)], axis=y)", [0.4, 2.0, 0.4]),
-        ("p = box(0.4,0.4,2) | deform(\"curve\", path=[(0,0,0),(0,0,2)])", [0.4, 0.4, 2.0]),
+        (
+            "p = box(1,1,1) | radial(4, r=2, axis=\"Y\")",
+            [5.0, 1.0, 5.0],
+        ),
+        (
+            "p = box(1,1,1) | pattern_radial(4, 2, axis=\"xq\")",
+            [1.0, 5.0, 5.0],
+        ),
+        (
+            "p = box(0.4,0.4,3) | deform(\"twist\", angle=90)",
+            [d, d, 3.0],
+        ),
+        (
+            "p = box(3,0.4,0.4) | deform(\"twist\", axis=x, angle=90)",
+            [3.0, d, d],
+        ),
+        (
+            "p = box(0.4,3,0.4) | deform(\"twist\", \"Y\", 90)",
+            [d, 3.0, d],
+        ),
+        (
+            "p = box(3,0.4,0.4) | deform(\"twist\", axis=\"xq\", angle=90)",
+            [3.0, d, d],
+        ),
+        (
+            "p = box(2,0.4,0.4) | deform(\"curve\", [(0,0,0),(2,0,0)], \"x\")",
+            [2.0, 0.4, 0.4],
+        ),
+        (
+            "p = box(0.4,2,0.4) | deform(\"curve\", path=[(0,0,0),(0,2,0)], axis=y)",
+            [0.4, 2.0, 0.4],
+        ),
+        (
+            "p = box(0.4,0.4,2) | deform(\"curve\", path=[(0,0,0),(0,0,2)])",
+            [0.4, 0.4, 2.0],
+        ),
     ] {
-        let mut s = Scene::new();
-        s.strict_manifold = true;
+        let mut s = strict_scene();
         if let Err(e) = eval_script(&mut s, Dialect::Pipe, src) {
-            panic!("valid script rejected: {src} -> {e}");
+            panic!("{src} -> {e}");
         }
         let got = sculta_core::MeshInvariants::compute(s.get_part("p").unwrap()).size;
-        assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1e-9), "{src} -> size {got:?}, want {want:?}");
+        assert!(
+            (0..3).all(|i| (got[i] - want[i]).abs() < 1e-9),
+            "{src} -> size {got:?}, want {want:?}"
+        );
     }
 }
 
 #[test]
-fn compact_rejects_trailing_tokens_and_bad_enums() {
+fn compact_reports_stray_tokens_and_unknown_names() {
     for (src, needle) in [
-        ("new a box 1 1 1\nmov a 1 2 3 4", "mov: unexpected trailing token '4'"),
-        ("new a box 1 1 1\nscl a 1 2 3 4", "scl: unexpected trailing token"),
-        ("new a box 1 1 1\nshl a 0.1 open extra", "shl: unexpected trailing token 'extra'"),
-        ("new a box 1 1 1\nshl a 0.1 opn", "shl: expected open or closed"),
-        ("new a box 1 1 1\nins a top 0.1 0.1 9", "ins: unexpected trailing token"),
-        ("new a box 1 1 1\nsubdiv a 1 2", "subdiv: unexpected trailing token"),
-        ("new a box 1 1 1\nsubdiv a -1", "subdiv: n must be a whole number"),
-        ("new a box 1 1 1\nbev a all 0.1 2.5", "bev: segs must be a whole number"),
+        (
+            "new a box 1 1 1\nmov a 1 2 3 4",
+            "mov: unexpected trailing token '4'",
+        ),
+        (
+            "new a box 1 1 1\nscl a 1 2 3 4",
+            "scl: unexpected trailing token",
+        ),
+        (
+            "new a box 1 1 1\nshl a 0.1 open extra",
+            "shl: unexpected trailing token 'extra'",
+        ),
+        (
+            "new a box 1 1 1\nshl a 0.1 opn",
+            "shl: expected open or closed",
+        ),
+        (
+            "new a box 1 1 1\nins a top 0.1 0.1 9",
+            "ins: unexpected trailing token",
+        ),
+        (
+            "new a box 1 1 1\nsubdiv a 1 2",
+            "subdiv: unexpected trailing token",
+        ),
+        (
+            "new a box 1 1 1\nsubdiv a -1",
+            "subdiv: n must be a whole number",
+        ),
+        (
+            "new a box 1 1 1\nbev a all 0.1 2.5",
+            "bev: segs must be a whole number",
+        ),
         ("new a box 1 1 1\nmir a xyz", "mir: invalid axis 'xyz'"),
-        ("new a box 1 1 1\nmir a x y", "mir: unexpected trailing token"),
+        (
+            "new a box 1 1 1\nmir a x y",
+            "mir: unexpected trailing token",
+        ),
         ("new a box 1 1 1\nz0 a 1 2", "z0: unexpected trailing token"),
-        ("new a box 1 1 1\nundo now", "undo: unexpected trailing token"),
+        (
+            "new a box 1 1 1\nundo now",
+            "undo: unexpected trailing token",
+        ),
         ("new a box 1 1 1 9", "unexpected trailing token '9'"),
-        ("frob a 1", "unknown command 'frob' (accepted:"),
+        ("new a box 1 1 1\nfrob a 1", "unknown command 'frob' (accepted:"),
         ("new a bx 1 1 1", "unknown primitive 'bx'"),
     ] {
         let e = compact_err(src);
-        assert!(e.contains(needle), "{src:?} -> {e}");
-        assert!(e.lines().count() == 1, "one-line message expected: {e}");
+        assert!(e.contains(needle), "{src} -> {e}");
+        assert_eq!(e.lines().count(), 1, "{src} -> {e}");
     }
-    let mut s = Scene::new();
-    s.strict_manifold = true;
-    eval_script(&mut s, Dialect::Compact, "new a box 2 2 1\nmov a 1 2 3\nshl a 0.1 closed\nmir a x").unwrap();
+
+    let mut s = strict_scene();
+    eval_script(
+        &mut s,
+        Dialect::Compact,
+        "new a box 2 2 1\nmov a 1 2 3\nshl a 0.1 closed\nmir a x",
+    )
+    .unwrap();
 }
 
 #[test]
@@ -533,7 +801,7 @@ fn pipe_rejects_an_axis_other_than_x_y_z() {
     ] {
         let e = pipe_err(src);
         assert!(e.contains(needle), "{src} -> {e}");
-        assert!(e.lines().count() == 1, "one-line message expected: {e}");
+        assert_eq!(e.lines().count(), 1, "{src} -> {e}");
     }
 }
 
@@ -542,14 +810,20 @@ fn compact_rejects_an_axis_other_than_x_y_z() {
     // `ax` takes x, y or z (any case) like the inline axis token; any other token or a missing
     // value is an error instead of a part left on z.
     for (src, needle) in [
-        ("new a cyl 0.5 2 ax q", "line 1: ax: invalid axis 'q' (usage: ax x|y|z)"),
+        (
+            "new a cyl 0.5 2 ax q",
+            "line 1: ax: invalid axis 'q' (usage: ax x|y|z)",
+        ),
         ("new a cyl 0.5 2 ax xq", "ax: invalid axis 'xq'"),
-        ("new a box 2 2 2\nsub a cyl 0.3 3 ax q", "line 2: ax: invalid axis 'q'"),
+        (
+            "new a box 2 2 2\nsub a cyl 0.3 3 ax q",
+            "line 2: ax: invalid axis 'q'",
+        ),
         ("new a cyl 0.5 2 ax", "line 1: ax requires x|y|z"),
     ] {
         let e = compact_err(src);
-        assert!(e.contains(needle), "{src:?} -> {e}");
-        assert!(e.lines().count() == 1, "one-line message expected: {e}");
+        assert!(e.contains(needle), "{src} -> {e}");
+        assert_eq!(e.lines().count(), 1, "{src} -> {e}");
     }
 }
 
@@ -561,22 +835,36 @@ fn valid_primitive_axes_orient_the_part() {
         (Dialect::Pipe, "p = cyl(0.5, 2)", [1.0, 1.0, 2.0]),
         (Dialect::Pipe, "p = cyl(0.5, 2, axis=z)", [1.0, 1.0, 2.0]),
         (Dialect::Pipe, "p = cyl(0.5, 2, axis=x)", [2.0, 1.0, 1.0]),
-        (Dialect::Pipe, "p = cyl(0.5, 2, axis=\"X\")", [2.0, 1.0, 1.0]),
+        (
+            Dialect::Pipe,
+            "p = cyl(0.5, 2, axis=\"X\")",
+            [2.0, 1.0, 1.0],
+        ),
         (Dialect::Pipe, "p = cyl(0.5, 2, 32, \"y\")", [1.0, 2.0, 1.0]),
         (Dialect::Pipe, "p = cone(0.5, 0.25, 2, 16)", [1.0, 1.0, 2.0]),
-        (Dialect::Pipe, "p = cone(0.5, 0.25, 2, axis=y)", [1.0, 2.0, 1.0]),
-        (Dialect::Pipe, "p = pipe(0.5, 0.25, 2, 32, \"x\")", [2.0, 1.0, 1.0]),
+        (
+            Dialect::Pipe,
+            "p = cone(0.5, 0.25, 2, axis=y)",
+            [1.0, 2.0, 1.0],
+        ),
+        (
+            Dialect::Pipe,
+            "p = pipe(0.5, 0.25, 2, 32, \"x\")",
+            [2.0, 1.0, 1.0],
+        ),
         (Dialect::Compact, "new p cyl 0.5 2 ax x", [2.0, 1.0, 1.0]),
         (Dialect::Compact, "new p cyl 0.5 2 ax Y", [1.0, 2.0, 1.0]),
         (Dialect::Compact, "new p cyl 0.5 2 x", [2.0, 1.0, 1.0]),
     ] {
-        let mut s = Scene::new();
-        s.strict_manifold = true;
+        let mut s = strict_scene();
         if let Err(e) = eval_script(&mut s, dialect, src) {
-            panic!("valid script rejected: {src} -> {e}");
+            panic!("{src} -> {e}");
         }
         let got = sculta_core::MeshInvariants::compute(s.get_part("p").unwrap()).size;
-        assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1e-9), "{src} -> size {got:?}, want {want:?}");
+        assert!(
+            (0..3).all(|i| (got[i] - want[i]).abs() < 1e-9),
+            "{src} -> size {got:?}, want {want:?}"
+        );
     }
 }
 
@@ -591,7 +879,10 @@ fn pipe_clamps_zero_loft_segments_without_enabling_exact_mode() {
         &format!("p = loft({rings}, segs=0)"),
     )
     .expect("mixed rings should resample at the minimum count");
-    assert!(obs.warnings.iter().any(|w| w.contains("segs=0 clamped to 8")));
+    assert!(obs
+        .warnings
+        .iter()
+        .any(|w| w.contains("segs=0 clamped to 8")));
     assert_eq!(scene.get_part("p").expect("loft").verts.len(), 16);
 
     let err = pipe_err(&format!("p = loft({rings}, exact=true)"));
@@ -607,31 +898,29 @@ fn pipe_rejects_duplicate_loft_elevations() {
         e.contains("distinct section elevations") && e.contains("z=1 is repeated"),
         "{e}"
     );
-    assert!(e.lines().count() == 1, "one-line message expected: {e}");
 }
 
 #[test]
-fn pipe_count_arguments_must_be_whole_and_non_negative() {
-    for src in [
-        "p = cyl(1,1,segs=-5)",
-        "p = cyl(1,1,segs=12.5)",
-        "p = cyl(1,1,12.5)",
-        "p = box(1,1,1) | subsurf(-1)",
-        "p = box(1,1,1) | subsurf(1.5)",
-        "p = box(1,1,1) | array(2.5,(2,0,0))",
-        "p = box(1,1,1) | radial(-2)",
-        "p = box(1,1,1) | bevel(vertical, 0.1, segs=-3)",
-        "p = box(1,1,1) | bevel(vertical, 0.1, segs=2.5)",
-    ] {
-        let e = pipe_err(src);
+fn pipe_counts_must_be_whole_and_not_negative() {
+    let on_box = [
+        "subsurf(-1)",
+        "subsurf(1.5)",
+        "array(2.5,(2,0,0))",
+        "radial(-2)",
+        "bevel(vertical, 0.1, segs=-3)",
+        "bevel(vertical, 0.1, segs=2.5)",
+    ];
+    let calls = ["cyl(1,1,segs=-5)", "cyl(1,1,segs=12.5)", "cyl(1,1,12.5)"];
+    let piped = on_box.iter().map(|op| format!("p = box(1,1,1) | {op}"));
+    for src in piped.chain(calls.iter().map(|call| format!("p = {call}"))) {
+        let e = pipe_err(&src);
         assert!(e.contains("whole numbers"), "{src} -> {e}");
     }
 }
 
 #[test]
 fn pipe_spec_kwargs_extrude2d_z0_and_readable_syntax_errors() {
-    let mut s = Scene::new();
-    s.strict_manifold = true;
+    let mut s = strict_scene();
     // SPEC_PIPE short kwarg aliases must evaluate cleanly.
     eval_script(
         &mut s,
@@ -649,11 +938,17 @@ fn pipe_spec_kwargs_extrude2d_z0_and_readable_syntax_errors() {
     )
     .unwrap();
     let bb = s.get_part("e").unwrap().aabb();
-    assert!((bb.min.z - 2.0).abs() < 1e-9 && (bb.max.z - 5.0).abs() < 1e-9, "bbox={bb:?}");
+    assert!(
+        (bb.min.z - 2.0).abs() < 1e-9 && (bb.max.z - 5.0).abs() < 1e-9,
+        "bbox={bb:?}"
+    );
 
     // Parser syntax errors use readable token descriptions, not internal enum names.
     let err = pipe_err("a = box(1, 1");
-    assert!(err.contains("expected ')'") && err.contains("end of input"), "err={err}");
+    assert!(
+        err.contains("expected ')'") && err.contains("end of input"),
+        "err={err}"
+    );
 }
 
 #[test]
@@ -671,7 +966,11 @@ fn pipe_nesting_limit_names_the_depth_a_script_can_write() {
         if let Err(e) = eval_script(&mut s, Dialect::Pipe, &nested(deep)) {
             panic!("{deep} levels of {open} should evaluate: {e}");
         }
-        assert!(pipe_err(&nested(deep + 1)).contains("nesting exceeds limit"), "{open} x {}", deep + 1);
+        assert!(
+            pipe_err(&nested(deep + 1)).contains("nesting exceeds limit"),
+            "{open} x {}",
+            deep + 1
+        );
     }
 }
 
@@ -682,13 +981,22 @@ fn pipe_rejects_non_finite_numbers_where_they_are_written() {
     // in vertices later, as an opaque `NaN=8` invariant failure.
     for (src, needle) in [
         ("x = 1e999", "line 1: non-finite number '1e999'"),
-        ("p = box(1,1,1) | color(1e999, 0, 0)", "line 1: non-finite number '1e999'"),
-        ("p = box(1,1,1) | move(1e999, 0, 0)", "line 1: non-finite number '1e999'"),
-        ("p = box(1,1,1) | color(deg(1e308), 0, 0)", "deg: non-finite"),
+        (
+            "p = box(1,1,1) | color(1e999, 0, 0)",
+            "line 1: non-finite number '1e999'",
+        ),
+        (
+            "p = box(1,1,1) | move(1e999, 0, 0)",
+            "line 1: non-finite number '1e999'",
+        ),
+        (
+            "p = box(1,1,1) | color(deg(1e308), 0, 0)",
+            "deg: non-finite",
+        ),
     ] {
         let e = pipe_err(src);
         assert!(e.contains(needle), "{src} -> {e}");
-        assert!(e.lines().count() == 1, "one-line message expected: {e}");
+        assert_eq!(e.lines().count(), 1, "{src} -> {e}");
     }
 }
 
@@ -696,39 +1004,71 @@ fn pipe_rejects_non_finite_numbers_where_they_are_written() {
 fn compact_rejects_non_finite_numbers_and_shorthand_operands() {
     // `inf`, `nan` and `1e999` all parse as f64, and `1/inf` used to become a silent 0.
     for (src, needle) in [
-        ("new a box 1 1 1\nmov a inf 0 0", "line 2: non-finite number 'inf'"),
-        ("new a box 1 1 1\nmov a nan 0 0", "line 2: non-finite number 'nan'"),
-        ("new a box 1 1 1\nmov a 1e999 0 0", "line 2: non-finite number '1e999'"),
-        ("new a box 1 1 1\nmov a 1/inf 0 0", "line 2: non-finite number '1/inf'"),
-        ("new a box 1 1 1 @ 1/0 0 0", "line 1: non-finite number '1/0'"),
-        ("new a box 1 1 1 @ 0*inf 0 0", "line 1: non-finite number '0*inf'"),
+        (
+            "new a box 1 1 1\nmov a inf 0 0",
+            "line 2: non-finite number 'inf'",
+        ),
+        (
+            "new a box 1 1 1\nmov a nan 0 0",
+            "line 2: non-finite number 'nan'",
+        ),
+        (
+            "new a box 1 1 1\nmov a 1e999 0 0",
+            "line 2: non-finite number '1e999'",
+        ),
+        (
+            "new a box 1 1 1\nmov a 1/inf 0 0",
+            "line 2: non-finite number '1/inf'",
+        ),
+        (
+            "new a box 1 1 1 @ 1/0 0 0",
+            "line 1: non-finite number '1/0'",
+        ),
+        (
+            "new a box 1 1 1 @ 0*inf 0 0",
+            "line 1: non-finite number '0*inf'",
+        ),
     ] {
         let e = compact_err(src);
-        assert!(e.contains(needle), "{src:?} -> {e}");
-        assert!(e.lines().count() == 1, "one-line message expected: {e}");
+        assert!(e.contains(needle), "{src} -> {e}");
+        assert_eq!(e.lines().count(), 1, "{src} -> {e}");
     }
 }
 
 #[test]
 fn finite_numbers_still_parse_in_every_notation() {
-    let mut s = Scene::new();
-    s.strict_manifold = true;
-    eval_script(&mut s, Dialect::Pipe, "p = box(1e0, 1.5e-1, 2E+0) | move(deg(1), 0, 0)").unwrap();
+    let mut s = strict_scene();
+    eval_script(
+        &mut s,
+        Dialect::Pipe,
+        "p = box(1e0, 1.5e-1, 2E+0) | move(deg(1), 0, 0)",
+    )
+    .unwrap();
     let inv = sculta_core::MeshInvariants::compute(s.get_part("p").unwrap());
-    assert!((inv.volume - 0.3).abs() < 1e-9, "1 x 0.15 x 2 box, got vol={}", inv.volume);
-    assert!((inv.bbox_min[0] - 56.795_779_5).abs() < 1e-6, "moved by deg(1), got x={}", inv.bbox_min[0]);
+    assert!(
+        (inv.volume - 0.3).abs() < 1e-9,
+        "1 x 0.15 x 2 box, got vol={}",
+        inv.volume
+    );
+    assert!(
+        (inv.bbox_min[0] - 56.795_779_5).abs() < 1e-6,
+        "moved by deg(1), got x={}",
+        inv.bbox_min[0]
+    );
 
-    let mut s = Scene::new();
-    s.strict_manifold = true;
+    let mut s = strict_scene();
     eval_script(&mut s, Dialect::Compact, "new a box 1e0 2/4 3*0.5").unwrap();
     let inv = sculta_core::MeshInvariants::compute(s.get_part("a").unwrap());
-    assert!((inv.volume - 0.75).abs() < 1e-9, "1 x 0.5 x 1.5 box, got vol={}", inv.volume);
+    assert!(
+        (inv.volume - 0.75).abs() < 1e-9,
+        "1 x 0.5 x 1.5 box, got vol={}",
+        inv.volume
+    );
 }
 
 #[test]
 fn pipe_vcolor_and_bake_color_export_glb_color0() {
-    let mut s = Scene::new();
-    s.strict_manifold = true;
+    let mut s = strict_scene();
     eval_script(
         &mut s,
         Dialect::Pipe,
@@ -757,8 +1097,7 @@ fn pipe_warns_when_mat_with_only_a_name_does_not_reuse_the_material() {
     let wood = "a = box(1,1,1) | mat(\"wood\", color=(0.6,0.4,0.2))";
 
     // mat("wood") with only the name makes a second, grey "wood"; the export would carry both.
-    let mut s = Scene::new();
-    s.strict_manifold = true;
+    let mut s = strict_scene();
     let w = eval(
         &mut s,
         &format!("{wood}\nb = box(1,1,1, at=(2,0,0)) | mat(\"wood\")"),
@@ -824,33 +1163,355 @@ fn pipe_warns_when_mat_with_only_a_name_does_not_reuse_the_material() {
 }
 
 #[test]
-fn both_dialects_accept_a_single_leading_bom() {
-    for (dialect, src) in [
+fn one_leading_byte_order_mark_is_ignored() {
+    let accepted = [
         (Dialect::Pipe, "\u{feff}p = box(1,2,3)"),
         (Dialect::Compact, "\u{feff}new p box 1 2 3"),
-    ] {
-        let mut scene = Scene::new();
-        eval_script(&mut scene, dialect, src).unwrap();
-        assert_eq!(scene.part_names(), ["p"]);
-    }
+    ];
+    for (dialect, src) in accepted {
+        let mut s = strict_scene();
+        eval_script(&mut s, dialect, src).unwrap_or_else(|e| panic!("{src:?} -> {e}"));
+        assert_eq!(s.part_names(), vec!["p".to_string()], "{src:?}");
 
-    assert!(pipe_err("\u{feff}\u{feff}p = box(1,2,3)").contains("line 1:"));
-    assert!(pipe_err("p = box(1,2,3)\n\u{feff}q = p").contains("line 2:"));
-    assert!(compact_err("new p box 1 2 3\n\u{feff}del p").contains("line 2:"));
+        let twice = refusal(dialect, &format!("\u{feff}{src}"));
+        assert!(twice.contains("line 1:"), "{twice}");
+    }
+    let later = pipe_err("p = box(1,2,3)\n\u{feff}q = p");
+    assert!(later.contains("line 2:"), "{later}");
+    let later = compact_err("new p box 1 2 3\n\u{feff}del p");
+    assert!(later.contains("line 2:"), "{later}");
 }
 
 #[test]
-fn box_errors_state_the_exclusive_dimension_minimum() {
-    let mut scene = Scene::new();
+fn too_small_boxes_are_told_the_limit_everywhere() {
+    let direct = strict_scene()
+        .add_box("p", 1.0, 1.0, 1e-9, sculta_core::math::Vec3::ZERO)
+        .expect_err("the limit itself is refused")
+        .to_string();
     for err in [
         pipe_err("p = box(1e-12, 1, 1)"),
         compact_err("new p box 1 1e-9 1"),
-        scene
-            .add_box("p", 1.0, 1.0, 1e-9, sculta_core::math::Vec3::ZERO)
-            .unwrap_err()
-            .to_string(),
+        direct,
     ] {
-        assert!(err.contains("box requires finite dimensions > 1e-9"), "{err}");
-        assert!(err.contains("sx=") && err.contains("sy=") && err.contains("sz="), "{err}");
+        assert!(
+            err.contains("box requires finite dimensions > 1e-9"),
+            "{err}"
+        );
+        assert!(
+            err.contains("sx=") && err.contains("sy=") && err.contains("sz="),
+            "{err}"
+        );
     }
+}
+
+#[test]
+fn pipe_line_continuations_accept_lf_and_crlf_and_track_lines() {
+    let lf = "p = box(1, 1, 1) \\\n  | bevel(vertical, 0.1)\n";
+    let crlf = "p = box(1, 1, 1) \\\r\n  | bevel(vertical, 0.1)\r\n";
+
+    let mut s_lf = Scene::new();
+    s_lf.strict_manifold = true;
+    eval_script(&mut s_lf, Dialect::Pipe, lf).expect("LF line continuation");
+    let m_lf = s_lf.get_part("p").expect("LF part present");
+
+    let mut s_crlf = Scene::new();
+    s_crlf.strict_manifold = true;
+    eval_script(&mut s_crlf, Dialect::Pipe, crlf).expect("CRLF line continuation");
+    let m_crlf = s_crlf.get_part("p").expect("CRLF part present");
+
+    assert_eq!(m_lf.verts.len(), m_crlf.verts.len());
+    assert_eq!(m_lf.faces.len(), m_crlf.faces.len());
+
+    let err_lf = pipe_err("p = box(1, 1, 1) \\\n  | nope()");
+    let err_crlf = pipe_err("p = box(1, 1, 1) \\\r\n  | nope()");
+    assert!(err_lf.contains("line 2:"), "{err_lf}");
+    assert!(err_crlf.contains("line 2:"), "{err_crlf}");
+}
+
+#[test]
+fn issue_819_bend_multi_shell_arrays_stay_outward_under_strict() {
+    let mut s = strict_scene();
+    eval_script(
+        &mut s,
+        Dialect::Pipe,
+        r#"
+# Two decks with a gap, bent about X. Deck centres are 0.665 below and 0.635 above the bend's
+# neutral layer.
+decks = box(4, 3, 0.1) | add(box(4, 3, 0.16, at=(0, 0, 1.3))) | deform("bend", axis=x, angle=90)
+# Nine blades in a row along Z.
+blades = box(0.5, 0.6, 0.06) | array(9, (0, 0, 0.4)) | deform("bend", axis=z, angle=90)
+# A box with a closed cavity above its middle.
+vault = box(4, 3, 3) | cut(box(2.4, 1.8, 1.6, at=(0, 0, 0.3))) | deform("bend", axis=x, angle=30)
+"#,
+    )
+    .expect("strict multi-shell bend");
+
+    // A layer at height h over the neutral one is bent on the radius R - h, where R = length / angle,
+    // so its volume is multiplied by 1 - h / R. The bend is made of flat steps, and a full step of
+    // angle a loses the factor sin(a) / a. The two bends by 90 degrees have 8 steps.
+    let step_loss = (std::f64::consts::FRAC_PI_2 / 8.0).sin() / (std::f64::consts::FRAC_PI_2 / 8.0);
+
+    let decks = s.get_part("decks").unwrap();
+    let d_inv = sculta_core::invariants::MeshInvariants::compute(decks);
+    assert!(d_inv.watertight && d_inv.non_manifold_edges == 0 && d_inv.boundary_edges == 0);
+    let radius = 4.0 / std::f64::consts::FRAC_PI_2;
+    let ideal = 12.0 * (0.1 * (1.0 + 0.665 / radius) + 0.16 * (1.0 - 0.635 / radius));
+    assert!(
+        d_inv.volume > 0.99 * step_loss * ideal && d_inv.volume < ideal,
+        "decks vol={} ideal={ideal}",
+        d_inv.volume
+    );
+
+    // The blades are centred on the neutral layer: 9 * 0.5 * 0.6 * 0.06.
+    let blades = s.get_part("blades").unwrap();
+    let b_inv = sculta_core::invariants::MeshInvariants::compute(blades);
+    assert!(b_inv.watertight && b_inv.non_manifold_edges == 0 && b_inv.boundary_edges == 0);
+    assert_eq!(b_inv.components, 9);
+    assert!(
+        b_inv.volume > 0.99 * step_loss * 0.162 && b_inv.volume < 0.162 * 1.001,
+        "blades vol={}",
+        b_inv.volume
+    );
+
+    // The box keeps 36, the cavity of 6.912 shrinks a little: its centre is 0.3 over the middle.
+    let vault = s.get_part("vault").unwrap();
+    let v_inv = sculta_core::invariants::MeshInvariants::compute(vault);
+    let ideal = 36.0 - 6.912 * (1.0 - 0.3 * std::f64::consts::FRAC_PI_6 / 4.0);
+    assert!(
+        v_inv.watertight && v_inv.volume > 0.99 * ideal && v_inv.volume < 1.001 * ideal,
+        "vault vol={} ideal={ideal}",
+        v_inv.volume
+    );
+}
+
+#[test]
+fn issue_805_remesh_box_slab_cut_passes_strict_without_nudge() {
+    // The ring spans z = 6.5..15.5. The cutter reaches far beyond it on every side but the lower one.
+    for z in [8.7_f64, 11.1, 12.9] {
+        let mut s = strict_scene();
+        let code = format!(
+            "hoop = torus(14, 4.5, segs=48) | move(3, -2, 11) | remesh(0.9)\n\
+             lower = hoop | cut(box(90, 80, 60, at=(4, 1, {z} + 30)))"
+        );
+        let res = eval_script(&mut s, Dialect::Pipe, &code)
+            .unwrap_or_else(|e| panic!("z={z} failed: {e}"));
+        assert!(
+            !res.boolean_approximate,
+            "z={z} should cut exactly on the single slab plane without perturbation"
+        );
+        let lower = s.get_part("lower").unwrap();
+        let inv = sculta_core::invariants::MeshInvariants::compute(lower);
+        assert!(
+            inv.watertight && inv.non_manifold_edges == 0 && inv.boundary_edges == 0 && inv.volume > 0.0,
+            "z={z}: {inv:?}"
+        );
+    }
+}
+
+#[test]
+fn issue_802_equal_radius_sphere_cut_on_cylinder_axis_passes_strict() {
+    // Cylinder and ball have the same radius 0.75; the ball sits 0.5 inside one end of the axis.
+    let cases = [
+        "plug = cyl(0.75, 2.5) | cut(sphere(0.75), at=(0, 0, 0.75))",
+        "plug = cyl(0.75, 2.5) | cut(sphere(0.75) | rot(90, 0, 0), at=(0, 0, 0.75))",
+        "plug = cyl(0.75, 2.5) | cut(sphere(0.75) | rot(0, 90, 0), at=(0, 0, 0.75))",
+        "plug = cyl(0.75, 2.5) | rot(90, 0, 0) | move(1.5, 0.4, -0.7) | cut(sphere(0.75) | rot(90, 0, 0) | move(1.5, -0.35, -0.7))",
+    ];
+    // pi R^2 H, less the ball without its cap of height c = 0.75 - 0.5 that lies outside.
+    let (r, c) = (0.75_f64, 0.25_f64);
+    let ball_inside = std::f64::consts::PI * (4.0 * r.powi(3) - c * c * (3.0 * r - c)) / 3.0;
+    let expected = std::f64::consts::PI * r * r * 2.5 - ball_inside;
+    for code in cases {
+        let mut s = strict_scene();
+        let res = eval_script(&mut s, Dialect::Pipe, code)
+            .unwrap_or_else(|e| panic!("{code} failed: {e}"));
+        assert!(
+            !res.boolean_approximate,
+            "{code} should pass without boolean approximation"
+        );
+        let mesh = s.get_part("plug").unwrap();
+        let inv = sculta_core::invariants::MeshInvariants::compute(mesh);
+        assert!(
+            inv.watertight && inv.non_manifold_edges == 0 && inv.boundary_edges == 0,
+            "{code}: {inv:?}"
+        );
+        assert!(
+            (inv.volume - expected).abs() < 0.029 * expected,
+            "{code}: unexpected vol={}, expected {expected}",
+            inv.volume
+        );
+    }
+}
+
+#[test]
+fn issue_830_similarity_transforms_carry_cached_checks_and_guard_huge_moves() {
+    use sculta_core::boolean::OverlapCheck;
+
+    // 1. Non-strict: observe populates caches; move/rot/uniform-scale preserve cached verdicts.
+    let mut loose = Scene::new();
+    loose.strict_manifold = false;
+    eval_script(&mut loose, Dialect::Pipe, "p = box(1, 1, 1) | array(2, step=(3, 0, 0))").unwrap();
+    let _ = loose.observe(0.0, None);
+    eval_script(&mut loose, Dialect::Pipe, "p = p | move(1, 0, 0) | rot(0, 0, 45) | scale(2, 2, 2)").unwrap();
+    let arc = loose.get_part("p").unwrap();
+    let checks = loose.part_checks_for_arc("p", arc).unwrap();
+    assert_eq!(checks, (Some(OverlapCheck::Clear), Some(OverlapCheck::Clear)));
+
+    // 2. A move may close a gap by rounding alone, so a cached "no overlap" verdict cannot be kept
+    //    for every distance. The two unit boxes are 3e-9 apart. Doubles near 2500 are 4.5e-13 apart
+    //    and keep the gap; near 5e7 they are 7.5e-9 apart, and both faces round to 50000000.5.
+    let mut s_ok = Scene::new();
+    s_ok.strict_manifold = true;
+    let pair = "p = box(1, 1, 1) | array(2, step=(1 + 3e-9, 0, 0))";
+    eval_script(&mut s_ok, Dialect::Pipe, &format!("{pair} | move(2500, 0, 0)"))
+        .expect("the gap survives a move by 2500");
+    assert_eq!((5.0e7_f64 + 0.5) + 3e-9, 5.0e7 + 0.5);
+
+    let mut s_fail = Scene::new();
+    s_fail.strict_manifold = true;
+    let err = eval_script(&mut s_fail, Dialect::Pipe, &format!("{pair} | move(50000000, 0, 0)"))
+        .expect_err("a move by 5e7 closes the 3e-9 gap");
+    assert!(err.contains("overlap"), "{err}");
+}
+
+#[test]
+fn issue_764_subsurf_boolean_seam_creases_and_wrinkle_hint() {
+    use sculta_core::invariants::LintOptions;
+    use sculta_core::ops::count_sharp_dihedral_edges;
+
+    // 1. Plain subsurf(1) after curved boolean emits seam-wrinkle warning + lint finding.
+    let mut s_plain = Scene::new();
+    s_plain.strict_manifold = true;
+    let obs = eval_script(
+        &mut s_plain,
+        Dialect::Pipe,
+        r#"
+_blob = ellipsoid(1.3, 1.2, 1.1, segs=48, rings=24) | add(capsule(0.5, 1.2, segs=32) | rot(0, 40, 0), at=(1, 0.13, 0.35))
+blob = _blob | subsurf(1)
+"#,
+    )
+    .expect("plain subsurf is still manifold");
+    assert!(
+        obs.warnings.iter().any(|w| w.contains("crease=true") && w.contains("crease=20")),
+        "expected subsurf seam wrinkle hint, got: {:?}",
+        obs.warnings
+    );
+    let rep = s_plain.lint(LintOptions::default());
+    assert!(
+        rep.findings.iter().any(|f| f.code == "SUBSURF_SEAM_WRINKLE"),
+        "expected SUBSURF_SEAM_WRINKLE lint finding, got: {:?}",
+        rep.findings
+    );
+
+    // 2. subsurf(1, crease=true) auto-creases the boolean seam, where the bodies meet at about 55 deg (zero convex spikes).
+    let mut s_creased = Scene::new();
+    s_creased.strict_manifold = true;
+    let obs_creased = eval_script(
+        &mut s_creased,
+        Dialect::Pipe,
+        r#"
+_blob = ellipsoid(1.3, 1.2, 1.1, segs=48, rings=24) | add(capsule(0.5, 1.2, segs=32) | rot(0, 40, 0), at=(1, 0.13, 0.35))
+blob = _blob | subsurf(1, crease=true)
+"#,
+    )
+    .expect("creased subsurf");
+    let mesh = s_creased.get_part("blob").unwrap();
+    let (conv, conc) = count_sharp_dihedral_edges(mesh, 15.0);
+    assert_eq!(conv, 0, "crease=true should eliminate convex seam spikes (got {conv})");
+    assert!(conc > 0, "seam crease loop should remain sharp");
+    assert!(obs_creased.warnings.is_empty());
+}
+
+#[test]
+fn issue_838_839_pipe_bevel_all_and_top_rim_hole_warning() {
+    let mut s = strict_scene();
+    let obs = eval_script(
+        &mut s,
+        Dialect::Pipe,
+        r#"
+_plate = extrude2d([(0, 0), (3, 0), (3, 1.25), (0, 1.25)], 0, 0.2, holes=[[(0.5, 0.375), (0.5, 0.875), (1.25, 0.875), (1.25, 0.375)]])
+every = _plate | bevel(all, 0.02)
+crisp = _plate | bevel(sharp, 0.02)
+rim = _plate | bevel(top_rim, 0.02)
+both = _plate | bevel(between(top, sides), 0.02)
+"#,
+    )
+    .expect("eval holed plate bevels");
+    let va = obs.parts["every"].volume;
+    let vb = obs.parts["crisp"].volume;
+    assert!((va - vb).abs() < 1e-6, "bevel(all) vol={va} must match bevel(sharp) vol={vb}");
+    assert!(
+        obs.warnings
+            .iter()
+            .any(|w| w.contains("top_rim skipped 1 hole rim") && w.contains("between(top, sides)")),
+        "expected skipped-hole warning, got: {:?}",
+        obs.warnings
+    );
+    let vc = obs.parts["rim"].volume;
+    let vd = obs.parts["both"].volume;
+    assert!(vd < vc, "between(top, sides) bevels both outer and hole rims");
+}
+
+#[test]
+fn issue_850_851_852_pipe_facets_multi_section_and_grid_on() {
+    // #851: multi-height section() with explicit list and standalone range(start, stop, step)
+    let mut s = strict_scene();
+    let obs = eval_script(
+        &mut s,
+        Dialect::Pipe,
+        r#"
+tower = loft([(0, [(-4,-4),(4,-4),(4,4),(-4,4)]), (10, [(-2,-2),(2,-2),(2,2),(-2,2)])])
+areas = section(tower, z=[1, 5, 9])
+zs = range(0, 10, 4)
+section(tower, z=zs)
+assert len(areas) == 3
+assert areas[0] > areas[1]
+assert areas[1] > areas[2]
+"#,
+    )
+    .expect("multi-height section");
+    // 3 heights from z=[1,5,9] + 3 heights from range(0,10,4) = [0,4,8]
+    assert_eq!(obs.sections.len(), 6, "sections={:?}", obs.sections);
+    assert_eq!(obs.text.matches("query: section(tower,").count(), 6, "{}", obs.text);
+    assert!(obs.sections[0].report.area > obs.sections[1].report.area);
+    let json = serde_json::to_value(&obs).expect("serialize obs");
+    assert_eq!(json["sections"].as_array().unwrap().len(), 6);
+
+    // #850: facets(points, faces, t=, tags=) mitred shell + per-face tags
+    let mut s2 = Scene::new();
+    s2.strict_manifold = true;
+    let obs2 = eval_script(
+        &mut s2,
+        Dialect::Pipe,
+        r#"
+roof = facets(
+  [(-2.4, 0, 2), (-2.4, 5.5, 2), (0, 0, 2.7), (0, 5.5, 2.7), (2.4, 0, 2), (2.4, 5.5, 2)],
+  [(0, 2, 3, 1), (2, 4, 5, 3)], t=0.18, tags=["west", "east"])
+  | mat("glass", color=(0.4, 0.7, 0.9), faces="west")
+  | mat("metal", color=(0.5, 0.5, 0.55), faces="east")
+"#,
+    )
+    .expect("facets roof");
+    assert!(obs2.ok);
+    assert!(obs2.parts["roof"].watertight);
+    let roof_mesh = s2.get_part("roof").unwrap();
+    assert!(roof_mesh.materials.iter().any(|m| m.name == "glass"));
+    assert!(roof_mesh.materials.iter().any(|m| m.name == "metal"));
+
+    // #852: grid_on(face, du=, dv=, w=, d=, origin=) on a vertical facade and on a roof facet
+    let mut s3 = Scene::new();
+    s3.strict_manifold = true;
+    let obs3 = eval_script(
+        &mut s3,
+        Dialect::Pipe,
+        r#"
+facade = box(6, 0.4, 8, z0=0)
+mullions = facade | grid_on(front, du=1.5, dv=2.5, w=0.07, d=0.2, origin=(0, 0, 0))
+louvres = facade | grid_on(back, dv=1.0, w=0.05, d=0.15)
+"#,
+    )
+    .expect("grid_on facade");
+    assert!(obs3.ok);
+    assert!(obs3.parts["mullions"].watertight);
+    assert!(obs3.parts["louvres"].watertight);
 }

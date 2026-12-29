@@ -5,10 +5,12 @@ use crate::profiles::{MaterialProfile, PrinterProfile};
 use crate::units::scale_mesh_to_mm;
 use crate::PrintError;
 use sculta_core::math::{Aabb, Vec3};
+use sculta_core::print_facets::refine_curved_facets;
 use sculta_core::render::render_quad_png_bytes;
 use sculta_core::{Material, PolyMesh, Scene};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::fmt::Write as _;
@@ -30,6 +32,10 @@ pub struct Export3mfOptions {
     pub modifier_parts: Vec<String>,
     /// Whether to render and embed the 256x256 `Metadata/plate_1.png` thumbnail (default `true`).
     pub include_thumbnail: bool,
+    /// Optional bed-placement translation `[tx, ty, tz]` in mm written as a 3MF `<item transform="..."/>`
+    /// attribute so the exported `.3mf` preserves the exact checked pose (#876).
+    #[serde(default)]
+    pub build_transform_mm: Option<[f64; 3]>,
 }
 
 impl Default for Export3mfOptions {
@@ -41,6 +47,7 @@ impl Default for Export3mfOptions {
             nozzle_mm: None,
             modifier_parts: Vec::new(),
             include_thumbnail: true,
+            build_transform_mm: None,
         }
     }
 }
@@ -880,6 +887,13 @@ fn export_3mf_parts(
         }
     }
 
+    // Slicers print the facets they are given, so follow curved faces more closely.
+    let parts: Vec<(&str, Cow<'_, PolyMesh>)> = parts
+        .iter()
+        .map(|(name, mesh)| (name.as_str(), refine_curved_facets(mesh, 1.0)))
+        .collect();
+    let parts = &parts[..];
+
     // Step 1: Global material deduplication across all parts
     let mut global_mats: Vec<(String, [u8; 4])> = Vec::new();
     let mut mat_lookup: HashMap<(String, [u8; 4]), usize> = HashMap::new();
@@ -1053,16 +1067,27 @@ fn export_3mf_parts(
         let area_mm2: f64 = (0..mesh.faces.len()).map(|fi| mesh.face_area(fi)).sum();
         assemblies.push(AssemblyInfo {
             asm_obj_id,
-            part_name: part_name.clone(),
+            part_name: part_name.to_string(),
             bbox: mesh.aabb(),
             area_mm2,
             submeshes,
         });
     }
 
+    let build_shift = options
+        .build_transform_mm
+        .filter(|t| t[0].abs() + t[1].abs() + t[2].abs() > 1e-9);
     model_xml.push_str("</resources><build>");
     for asm in &assemblies {
-        let _ = write!(model_xml, r#"<item objectid="{}"/>"#, asm.asm_obj_id);
+        if let Some([tx, ty, tz]) = build_shift {
+            let _ = write!(
+                model_xml,
+                r#"<item objectid="{}" transform="1 0 0 0 1 0 0 0 1 {:.6} {:.6} {:.6}"/>"#,
+                asm.asm_obj_id, tx, ty, tz
+            );
+        } else {
+            let _ = write!(model_xml, r#"<item objectid="{}"/>"#, asm.asm_obj_id);
+        }
     }
     model_xml.push_str("</build></model>");
 
@@ -1205,11 +1230,14 @@ fn export_3mf_parts(
         .map_err(|e| PrintError::Export(e.to_string()))?;
 
     // Step 7: Metadata/plate_1.json
+    let shift_vec = build_shift
+        .map(Vec3::from_array)
+        .unwrap_or(Vec3::ZERO);
     let mut full_bb = Aabb::empty();
     for asm in &assemblies {
         if asm.bbox.is_valid() {
-            full_bb.include(asm.bbox.min);
-            full_bb.include(asm.bbox.max);
+            full_bb.include(asm.bbox.min + shift_vec);
+            full_bb.include(asm.bbox.max + shift_vec);
         }
     }
     let bbox_objects: Vec<serde_json::Value> = assemblies

@@ -455,23 +455,42 @@ fn compute_mesh_signature(mesh: &PolyMesh) -> MeshSignature {
         }
     }
     for f in &mesh.faces {
-        topo_uv_hash = fnv_mix(topo_uv_hash, f.verts.len() as u64);
-        topo_uv_hash = fnv_mix(topo_uv_hash, f.mat_id as u64);
-        for &vi in &f.verts {
-            topo_uv_hash = fnv_mix(topo_uv_hash, vi as u64);
+        let fv = f.verts.as_slice();
+        topo_uv_hash = fnv_mix(topo_uv_hash, ((fv.len() as u64) << 16) | (f.mat_id as u64));
+        match *fv {
+            [a, b, c] => {
+                topo_uv_hash = fnv_mix(topo_uv_hash, a as u64);
+                topo_uv_hash = fnv_mix(topo_uv_hash, b as u64);
+                topo_uv_hash = fnv_mix(topo_uv_hash, c as u64);
+            }
+            [a, b, c, d] => {
+                topo_uv_hash = fnv_mix(topo_uv_hash, a as u64);
+                topo_uv_hash = fnv_mix(topo_uv_hash, b as u64);
+                topo_uv_hash = fnv_mix(topo_uv_hash, c as u64);
+                topo_uv_hash = fnv_mix(topo_uv_hash, d as u64);
+            }
+            _ => {
+                for &vi in fv {
+                    topo_uv_hash = fnv_mix(topo_uv_hash, vi as u64);
+                }
+            }
         }
-        topo_uv_hash = fnv_mix(topo_uv_hash, f.uvs.len() as u64);
-        for uv in &f.uvs {
-            let uq = (uv[0] * 1e4).round() as i64 as u64;
-            let vq = (uv[1] * 1e4).round() as i64 as u64;
-            topo_uv_hash = fnv_mix(topo_uv_hash, uq);
-            topo_uv_hash = fnv_mix(topo_uv_hash, vq);
+        if !f.uvs.is_empty() {
+            topo_uv_hash = fnv_mix(topo_uv_hash, (f.uvs.len() as u64) | (1u64 << 62));
+            for uv in &f.uvs {
+                let uq = (uv[0] * 1e4).round() as i64 as u64;
+                let vq = (uv[1] * 1e4).round() as i64 as u64;
+                topo_uv_hash = fnv_mix(topo_uv_hash, uq);
+                topo_uv_hash = fnv_mix(topo_uv_hash, vq);
+            }
         }
-        topo_uv_hash = fnv_mix(topo_uv_hash, f.colors.len() as u64);
-        for c in &f.colors {
-            for &ch in c {
-                let cq = (ch * 1e4).round() as i64 as u64;
-                topo_uv_hash = fnv_mix(topo_uv_hash, cq);
+        if !f.colors.is_empty() {
+            topo_uv_hash = fnv_mix(topo_uv_hash, (f.colors.len() as u64) | (1u64 << 63));
+            for c in &f.colors {
+                for &ch in c {
+                    let cq = (ch * 1e4).round() as i64 as u64;
+                    topo_uv_hash = fnv_mix(topo_uv_hash, cq);
+                }
             }
         }
     }
@@ -489,9 +508,11 @@ fn compute_mesh_signature(mesh: &PolyMesh) -> MeshSignature {
     }
 }
 
+type CanonicalFrame = ([usize; 4], [[f64; 3]; 3]);
+
 /// Select 4 well-conditioned spanning vertex indices `[i0, i1, i2, i3]` on `mesh`
 /// using greedy max-distance / max-area / max-volume selection with a 1.01 tie margin.
-fn select_canonical_frame(mesh: &PolyMesh) -> Option<([usize; 4], [[f64; 3]; 3])> {
+fn select_canonical_frame(mesh: &PolyMesh) -> Option<CanonicalFrame> {
     let nv = mesh.verts.len();
     if nv < 4 {
         return None;
@@ -564,16 +585,27 @@ enum MatchKind {
 /// Runs in O(V) with full-mesh verification.
 fn solve_trs_between(
     proto: &PolyMesh,
-    proto_frame: Option<([usize; 4], [[f64; 3]; 3])>,
+    proto_frame: &mut Option<Option<CanonicalFrame>>,
     cand: &PolyMesh,
 ) -> Option<(Trs, MatchKind)> {
     let nv = proto.verts.len();
     if nv == 0 || nv != cand.verts.len() || proto.faces.len() != cand.faces.len() {
         return None;
     }
-    // Verify identical face-vertex topology (guards against any 64-bit hash collision)
+    // Verify identical face-vertex topology (guards against any 64-bit hash collision),
+    // avoiding `memcmp` library calls on common 3- and 4-vertex faces.
     for (fa, fb) in proto.faces.iter().zip(&cand.faces) {
-        if fa.verts != fb.verts || fa.mat_id != fb.mat_id {
+        if fa.mat_id != fb.mat_id {
+            return None;
+        }
+        let va = fa.verts.as_slice();
+        let vb = fb.verts.as_slice();
+        let same = match (va, vb) {
+            (&[a0, a1, a2], &[b0, b1, b2]) => a0 == b0 && a1 == b1 && a2 == b2,
+            (&[a0, a1, a2, a3], &[b0, b1, b2, b3]) => a0 == b0 && a1 == b1 && a2 == b2 && a3 == b3,
+            _ => va == vb,
+        };
+        if !same {
             return None;
         }
     }
@@ -583,7 +615,7 @@ fn solve_trs_between(
     let tol = cand.aabb().size() * 1e-10;
     let matches = |d: Vec3| d.x.abs() <= tol.x && d.y.abs() <= tol.y && d.z.abs() <= tol.z;
 
-    // Fast path 1 & 2: pure translation (including identity)
+    // Fast path 1 & 2: pure translation (including identity) — avoids canonical frame solve.
     let dt = cand.verts[0] - proto.verts[0];
     let mut pure_trans = true;
     for i in 1..nv {
@@ -602,8 +634,9 @@ fn solve_trs_between(
         return Some((Trs::from_translation(dt), kind));
     }
 
-    // General path 3: 4-point canonical frame -> L = B * A^-1, t = q0 - L * p0
-    let ([i0, i1, i2, i3], a_inv) = proto_frame?;
+    // General path 3: lazily compute 4-point canonical frame only when non-translation TRS is needed.
+    let frame = *proto_frame.get_or_insert_with(|| select_canonical_frame(proto));
+    let ([i0, i1, i2, i3], a_inv) = frame?;
     let p0 = proto.verts[i0];
     let q0 = cand.verts[i0];
     let f1 = cand.verts[i1] - q0;
@@ -616,7 +649,7 @@ fn solve_trs_between(
     let l_clean = trs.linear_mat3();
     let t_clean = Vec3::new(trs.translation[0], trs.translation[1], trs.translation[2]);
 
-    // Check the recovered transform against every vertex, including those outside the frame.
+    // Full O(V) verification pass: guarantee zero visual error across every vertex
     for i in 0..nv {
         let pred = proto.verts[i].mul_mat3(&l_clean) + t_clean;
         if !matches(pred - cand.verts[i]) {
@@ -676,8 +709,7 @@ pub fn deduplicate_scene_nodes<'a>(nodes: &[SceneExportNode<'a>]) -> Deduplicate
     struct ProtoEntry<'a> {
         proto_idx: usize,
         mesh: &'a Arc<PolyMesh>,
-        frame: Option<([usize; 4], [[f64; 3]; 3])>,
-        frame_computed: bool,
+        frame: Option<Option<CanonicalFrame>>,
     }
 
     let mut prototypes: Vec<&'a Arc<PolyMesh>> = Vec::new();
@@ -723,11 +755,9 @@ pub fn deduplicate_scene_nodes<'a>(nodes: &[SceneExportNode<'a>]) -> Deduplicate
             if entry.mesh.materials != node.mesh.materials {
                 continue;
             }
-            if !entry.frame_computed {
-                entry.frame = select_canonical_frame(entry.mesh);
-                entry.frame_computed = true;
-            }
-            if let Some((recovered, kind)) = solve_trs_between(entry.mesh, entry.frame, node.mesh) {
+            if let Some((recovered, kind)) =
+                solve_trs_between(entry.mesh, &mut entry.frame, node.mesh)
+            {
                 if let Some(combined) = node.trs.compose(&recovered) {
                     match kind {
                         MatchKind::Identical => stats.translation_hits += 1,
@@ -756,7 +786,6 @@ pub fn deduplicate_scene_nodes<'a>(nodes: &[SceneExportNode<'a>]) -> Deduplicate
                 proto_idx,
                 mesh: node.mesh,
                 frame: None,
-                frame_computed: false,
             });
             instances.push(DedupInstance {
                 name: node.name,
@@ -806,6 +835,9 @@ pub struct GlbSceneOptions {
     pub gpu_instancing: bool,
     /// Force per-instance named glTF nodes (prevents collapsing into GPU batches).
     pub preserve_node_names: bool,
+    /// Keep separate polygon corners instead of welding vertices across distinct faces
+    /// (default `false`; triangles from the same polygon still share corners).
+    pub by_corner: bool,
 }
 
 impl Default for GlbSceneOptions {
@@ -815,6 +847,7 @@ impl Default for GlbSceneOptions {
             deduplicate: true,
             gpu_instancing: false,
             preserve_node_names: false,
+            by_corner: false,
         }
     }
 }
@@ -827,6 +860,7 @@ impl GlbSceneOptions {
             deduplicate: true,
             gpu_instancing: true,
             preserve_node_names: false,
+            by_corner: false,
         }
     }
 }

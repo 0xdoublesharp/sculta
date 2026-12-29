@@ -4,13 +4,29 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "sculta-mcp"
 path = "src/main.rs"
 
-[features]
-fast-uv = ["sculta-lang/fast-uv"]
+# `cargo binstall` takes the archive from the GitHub release and nothing else: no third-party builds,
+# no compiling. The Linux binaries are static, so glibc and musl hosts share one file.
+# The archive holds both `sculta` and `sculta-mcp`; `{ bin }` selects this crate's own.
+[package.metadata.binstall]
+pkg-fmt = "tgz"
+bin-dir = "{ bin }{ binary-ext }"
+disabled-strategies = ["quick-install", "compile"]
+
+[package.metadata.binstall.overrides]
+x86_64-unknown-linux-gnu = { pkg-url = "{ repo }/releases/download/v{ version }/sculta-linux-x86_64-musl.tar.gz" }
+x86_64-unknown-linux-musl = { pkg-url = "{ repo }/releases/download/v{ version }/sculta-linux-x86_64-musl.tar.gz" }
+aarch64-unknown-linux-gnu = { pkg-url = "{ repo }/releases/download/v{ version }/sculta-linux-aarch64-musl.tar.gz" }
+aarch64-unknown-linux-musl = { pkg-url = "{ repo }/releases/download/v{ version }/sculta-linux-aarch64-musl.tar.gz" }
+x86_64-apple-darwin = { pkg-url = "{ repo }/releases/download/v{ version }/sculta-macos-x86_64.tar.gz" }
+aarch64-apple-darwin = { pkg-url = "{ repo }/releases/download/v{ version }/sculta-macos-aarch64.tar.gz" }
+x86_64-pc-windows-msvc = { pkg-url = "{ repo }/releases/download/v{ version }/sculta-windows-x86_64.zip", pkg-fmt = "zip" }
+x86_64-pc-windows-gnu = { pkg-url = "{ repo }/releases/download/v{ version }/sculta-windows-x86_64.zip", pkg-fmt = "zip" }
 
 [dependencies]
 sculta-core = { path = "../sculta-core" }
@@ -19,3 +35,7 @@ serde_json = "1.0"
 
 [lints]
 workspace = true
+
+[features]
+fast-uv = ["sculta-lang/fast-uv"]
+jpeg = ["sculta-core/jpeg"]

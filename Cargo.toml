@@ -10,6 +10,8 @@ members = [
     "crates/sculta-print",
     "crates/sculta-cad",
     "crates/sculta-character",
+    "crates/sculta-sheet",
+    "crates/sculta-fem",
 ]
 default-members = [
     "crates/sculta-core",
@@ -19,10 +21,11 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.4.8-dev"
+version = "0.6.0"
 edition = "2021"
 rust-version = "1.82"
-license = "GPL-3.0-or-later"
+license = "MIT"
+repository = "https://github.com/wrong-nebula/sculta"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"
@@ -56,6 +59,14 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+[profile.ci]
+inherits = "release"
+# Avoid optimizing and linking the entire kernel for each integration test.
+lto = "off"
+opt-level = 1
+codegen-units = 64
+strip = "none"
 
 [profile.wasm-release]
 inherits = "release"

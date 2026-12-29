@@ -85,8 +85,9 @@ impl TrianglePreview<'_> {
                     {
                         continue;
                     }
-                    fb.raster_tri_gouraud(
-                        None, screen[a], screen[b], screen[c], shaded[a], shaded[b], shaded[c], *vp,
+                    fb.raster_tri_gouraud_lazy(
+                        None, screen[a], screen[b], screen[c], *vp,
+                        |rot| super::rotate_rgb(shaded[a], shaded[b], shaded[c], rot),
                     );
                 }
                 apply_ssao_and_silhouettes(&mut fb, bounds);

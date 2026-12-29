@@ -411,7 +411,7 @@ impl Character {
                 view,
                 render::PreviewOptions {
                     hide_labels: true,
-                    transparent: false,
+                    ..Default::default()
                 },
             ),
         }

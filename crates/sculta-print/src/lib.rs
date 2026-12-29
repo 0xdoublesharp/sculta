@@ -2,8 +2,10 @@
 //! diagnostic heatmap, slicer-ready .3mf / .step export, CLI, and opt-in MCP.
 
 pub mod bvh;
+pub mod calibration;
 pub mod dfm;
 pub mod export_3mf;
+pub mod gate;
 pub mod heatmap;
 pub mod mcp;
 pub mod orient;
@@ -11,13 +13,23 @@ pub mod profiles;
 pub mod units;
 
 pub use bvh::{BvhTri, ClosestPointHit, RayHit, TriBvh};
+pub use calibration::{
+    resolve_bore_fit, BoreOrientation, CalibrationStatus, FitCalibrationEntry,
+    FitCalibrationProfile, FitResolution,
+};
 pub use dfm::{
-    audit_mesh, audit_scene, CompactDfmIssue, CompactDfmReport, DfmCheckStatus, DfmIssue,
-    DfmOptions, DfmReport, FaceSeverity, PrintStats, SummaryDfmReport,
+    audit_mesh, audit_scene, compute_checked_pose, CheckedPose, CompactDfmIssue, CompactDfmReport,
+    DfmCheckStatus, DfmIssue, DfmOptions, DfmReport, FaceSeverity, PlacementMode, PrintStats,
+    SummaryDfmReport,
 };
 pub use export_3mf::{
     export_3mf_bytes, export_3mf_scene_bytes, export_step_mm_bytes, export_step_scaled_mm_bytes,
     Export3mfOptions,
+};
+pub use gate::{
+    verify_spec_on_mesh, BboxRequirement, BoreAxis, BoreErrors, BoreKind, BoreRequirement,
+    ExpectedBoreValues, FeatureCheckResult, FeatureCheckStatus, MeasuredBoreValues, SpecContract,
+    SpecEvalContext, SpecReport, UncheckedFeature,
 };
 pub use heatmap::{
     build_heatmap_mesh, build_heatmap_scene_mesh, merge_scene_for_heatmap, render_heatmap_png,
@@ -38,6 +50,7 @@ use sculta_core::export::{
 };
 use sculta_core::import::import_mesh_bytes_with_opts;
 use sculta_core::math::{Aabb, Vec3};
+use sculta_core::print_facets::refine_curved_facets;
 use sculta_core::{PolyMesh, Scene, Unit};
 use sculta_lang::{eval_script, Dialect};
 use std::io::Read;
@@ -241,6 +254,38 @@ impl LoadedInput {
         Ok(scaled)
     }
 
+    /// The millimetre geometry to write when `out` is a `.3mf`: the same parts, with the facets
+    /// they need to follow curved surfaces. `None` for every other format.
+    ///
+    /// The facets go in before scaling, which moves a scene's vertices but not the exact surfaces
+    /// its faces refer to.
+    pub fn refined_for_3mf(&self, scale_to_mm: f64, out: Option<&Path>) -> Result<Option<Self>> {
+        let is_3mf = out
+            .and_then(Path::extension)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("3mf"));
+        if !is_3mf || !scale_to_mm.is_finite() || scale_to_mm <= 0.0 {
+            return Ok(None);
+        }
+        self.with_print_facets(scale_to_mm)
+            .try_scaled_to_mm(scale_to_mm)
+            .map(Some)
+    }
+
+    fn with_print_facets(&self, scale_to_mm: f64) -> Self {
+        let refine = |mesh: &PolyMesh| refine_curved_facets(mesh, scale_to_mm).into_owned();
+        Self {
+            source_label: self.source_label.clone(),
+            is_sculta_source: self.is_sculta_source,
+            mesh_unit: self.mesh_unit,
+            geometry: match &self.geometry {
+                LoadedGeometry::Mesh(m) => LoadedGeometry::Mesh(refine(m)),
+                LoadedGeometry::Scene(s) => {
+                    LoadedGeometry::Scene(s.map_world_meshes(|mesh| refine(&mesh)))
+                }
+            },
+        }
+    }
+
     pub fn to_merged_mesh(&self) -> PolyMesh {
         match &self.geometry {
             LoadedGeometry::Mesh(m) => m.clone(),
@@ -276,6 +321,39 @@ impl LoadedInput {
         match &self.geometry {
             LoadedGeometry::Mesh(m) => export_3mf_bytes(m, printer, material, opts),
             LoadedGeometry::Scene(s) => export_3mf_scene_bytes(s, printer, material, opts),
+        }
+    }
+
+    /// Put already-mm geometry in an orientation found by [`Self::auto_orient_mm`] on a coarser
+    /// version of it.
+    pub fn oriented_like(
+        &self,
+        found: &OrientResult,
+        printer: &PrinterProfile,
+        opts: &DfmOptions,
+    ) -> Self {
+        let rotation = &found.best.rotation_matrix;
+        let geometry = match &self.geometry {
+            LoadedGeometry::Mesh(m) => LoadedGeometry::Mesh(orient::transform_and_align_mesh(
+                m,
+                rotation,
+                &m.aabb(),
+                printer,
+                opts,
+            )),
+            LoadedGeometry::Scene(s) => {
+                let merged = merge_scene_for_heatmap(s);
+                let shift = compute_orient_shift(&merged, rotation, printer, opts);
+                LoadedGeometry::Scene(
+                    s.map_world_vertices(|point| apply_mat3(rotation, point) + shift),
+                )
+            }
+        };
+        Self {
+            source_label: self.source_label.clone(),
+            is_sculta_source: self.is_sculta_source,
+            mesh_unit: Some(Unit::Millimeter),
+            geometry,
         }
     }
 

@@ -4,10 +4,11 @@
 //!   1. `eval`    — Execute transactional Sculta-Pipe code; returns compact state & spatial diff
 //!   2. `inspect` — Return scene invariants/tags or a domain topic spec without mutating state
 //!   3. `tx`      — Copy-on-write snapshot control (`checkpoint`, `rollback`, `undo`, `reset`)
-//!   4. `export`  — Export `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.svg`, `.blend` (via Blender bridge), or 4-view `.png`
+//!   4. `export`  — Export `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.svg`, `.blend` (via Blender bridge), or inline previews
 
 use sculta_core::invariants::DisplayVolume;
-use sculta_core::{Scene, SceneError};
+use sculta_core::render::{preview_size, render_view_bytes, PreviewFormat};
+use sculta_core::Scene;
 use sculta_lang::{eval_script, spec_topic, Dialect, SPEC_PIPE};
 use serde_json::{json, Value};
 use std::fs::OpenOptions;
@@ -39,20 +40,27 @@ struct ExportOptions<'a> {
     is_scene: bool,
     size: usize,
     view: &'a str,
+    mode: sculta_core::RenderMode,
+    inline: bool,
+}
+
+struct InlineImage {
+    format: PreviewFormat,
+    bytes: Vec<u8>,
 }
 
 struct ToolCallResult {
     is_error: bool,
     text: String,
-    png_blocks: Vec<Vec<u8>>,
+    images: Vec<InlineImage>,
 }
 
 impl ToolCallResult {
-    fn ok_with_pngs(text: impl Into<String>, png_blocks: Vec<Vec<u8>>) -> Self {
+    fn ok_with_images(text: impl Into<String>, images: Vec<InlineImage>) -> Self {
         Self {
             is_error: false,
             text: text.into(),
-            png_blocks,
+            images,
         }
     }
 
@@ -60,7 +68,7 @@ impl ToolCallResult {
         Self {
             is_error: true,
             text: text.into(),
-            png_blocks: Vec::new(),
+            images: Vec::new(),
         }
     }
 }
@@ -89,20 +97,210 @@ fn base64_encode(input: &[u8]) -> String {
     out
 }
 
+/// A canned instruction for an agent, with one optional argument placed between two pieces of
+/// text. `bin/sculta-mcp.mjs` serves the same prompts and resources; keep the two in step.
+struct Prompt {
+    name: &'static str,
+    description: &'static str,
+    argument: &'static str,
+    argument_description: &'static str,
+    /// Stands in for a missing or blank argument.
+    fallback: &'static str,
+    before: &'static str,
+    after: &'static str,
+}
+
+const PROMPTS: [Prompt; 3] = [
+    Prompt {
+        name: "print-ready-part",
+        description: "Model a part in millimetres, prove it is printable, and write a preview and a 3MF file.",
+        argument: "part",
+        argument_description: "Part to prepare; the whole scene if omitted.",
+        fallback: "the whole scene",
+        before: "Get ",
+        after: " ready for 3D printing with Sculta. Begin the script with units(\"mm\") and send it to eval with strict=true, so a broken solid is rolled back. Next call inspect with part set to each part's name: the solid must be closed (WT=ok NM=0 B=0), its bbox should start at z=0 so that it rests on the print bed, and wall_min and wall_p01 should be at least 1.2 mm, or the minimum the user gave for their printer. Call inspect with lint=true for loose shells and other faults, correct them with eval, and measure again. Once everything passes, call export once with paths=[\"preview.png\", \"print.3mf\"], plus part for a single part or scene=true for all parts. Look at the preview, then report the size, the thinnest wall and the files written.",
+    },
+    Prompt {
+        name: "visual-review",
+        description: "Judge the shape and proportions of a part from its measurements, several views and a section.",
+        argument: "part",
+        argument_description: "Part to review; the whole scene if omitted.",
+        fallback: "the whole scene",
+        before: "Review how ",
+        after: " looks before it is exported from Sculta. Start with the numbers: call inspect with part set to the part's name for size, symmetry and walls (no arguments for the whole scene), then inspect with lint=true for its findings. Then look at it: call export with a .png path and view=\"quad\", again with view=\"iso\" and size=1024, and once more with mode=\"section\" to see the inside; add part for a single part or scene=true for all parts. Compare the pictures with what was asked for: outline, proportions, edge softness, how details sit on the surface, and hollow or solid areas. Name the most visible problem first, change only the lines that cause it with eval, and render the same views again. Export the final model only when both the numbers and the pictures are right.",
+    },
+    Prompt {
+        name: "assembly-check",
+        description: "Check that the parts of a scene rest, touch and clear each other as intended, then export it.",
+        argument: "parts",
+        argument_description: "Parts to check, separated by commas; every part in the scene if omitted.",
+        fallback: "every part in the scene",
+        before: "Check the fit of ",
+        after: " in Sculta. Call inspect without arguments to list the parts with their positions, and inspect with topic=\"scene\" for the assert syntax. Decide for each pair whether it should touch, be joined or keep a gap. Call inspect with lint=true and compare its contacts line and findings with that plan: look for floating parts, overlaps and gaps too small to be meant. State the plan as checks in an eval call, using assert with grounded(part) for what stands on the floor, connected() when all parts must hang together, connected(part) for a part that must be one piece, and clearance(a, b) compared with the gap you want, or with 0.001 for parts that touch. Move or resize the parts that fail and repeat until all checks pass. Finish with export using scene=true and paths=[\"assembly.png\", \"assembly.glb\"], confirm in the picture that no part is missing, and list any contact you left on purpose.",
+    },
+];
+
+/// A piece of the language specification served as plain text.
+struct Resource {
+    uri: &'static str,
+    name: &'static str,
+    description: &'static str,
+}
+
+const RESOURCE_MIME: &str = "text/plain";
+const SPEC_URI: &str = "sculta://spec";
+
+const RESOURCES: [Resource; 8] = [
+    Resource {
+        uri: "sculta://spec",
+        name: "Sculta-Pipe specification",
+        description: "Short specification of the modeling language.",
+    },
+    Resource {
+        uri: "sculta://spec/patterns",
+        name: "Modeling patterns",
+        description: "Ways to build detailed props from several parts.",
+    },
+    Resource {
+        uri: "sculta://spec/deform",
+        name: "Deforming and blending",
+        description: "Hollowing, bending, surface mapping and smooth blends.",
+    },
+    Resource {
+        uri: "sculta://spec/curves",
+        name: "Sketches and curves",
+        description: "2D profiles, splines, extrusions and sweeps.",
+    },
+    Resource {
+        uri: "sculta://spec/uv",
+        name: "UVs and vertex colors",
+        description: "Unwrapping, tangents, vertex colors and decimation.",
+    },
+    Resource {
+        uri: "sculta://spec/normals",
+        name: "Normals and shading",
+        description: "Smooth and flat shading, normals and tangents.",
+    },
+    Resource {
+        uri: "sculta://spec/remesh",
+        name: "Repair and import",
+        description: "Mesh repair, remeshing, plane cuts and file import.",
+    },
+    Resource {
+        uri: "sculta://spec/scene",
+        name: "Scenes and assertions",
+        description: "Groups, instances and checks between parts.",
+    },
+];
+
+impl Prompt {
+    fn listing(&self) -> Value {
+        json!({
+            "name": self.name,
+            "description": self.description,
+            "arguments": [{
+                "name": self.argument,
+                "description": self.argument_description,
+                "required": false
+            }]
+        })
+    }
+
+    fn message(&self, arguments: Option<&Value>) -> Value {
+        let target = arguments
+            .and_then(|args| args.get(self.argument))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|given| !given.is_empty())
+            .unwrap_or(self.fallback);
+        let text = [self.before, target, self.after].concat();
+        json!({
+            "description": self.description,
+            "messages": [{ "role": "user", "content": { "type": "text", "text": text } }]
+        })
+    }
+}
+
+impl Resource {
+    fn listing(&self) -> Value {
+        json!({
+            "uri": self.uri,
+            "name": self.name,
+            "description": self.description,
+            "mimeType": RESOURCE_MIME
+        })
+    }
+
+    fn contents(&self) -> Result<Value, String> {
+        let text = match self.uri.strip_prefix(SPEC_URI).and_then(|rest| rest.strip_prefix('/')) {
+            Some(topic) => spec_topic(topic)?,
+            None => SPEC_PIPE,
+        };
+        Ok(json!({
+            "contents": [{ "uri": self.uri, "mimeType": RESOURCE_MIME, "text": text }]
+        }))
+    }
+}
+
+fn get_prompt(params: &Value) -> Result<Value, String> {
+    let wanted = params.get("name").and_then(Value::as_str);
+    match PROMPTS.iter().find(|p| Some(p.name) == wanted) {
+        Some(prompt) => Ok(prompt.message(params.get("arguments"))),
+        None => Err(format!("unknown prompt; use one of: {}", PROMPTS.each_ref().map(|p| p.name).join(", "))),
+    }
+}
+
+fn read_resource(params: &Value) -> Result<Value, String> {
+    let wanted = params.get("uri").and_then(Value::as_str);
+    match RESOURCES.iter().find(|r| Some(r.uri) == wanted) {
+        Some(resource) => resource.contents(),
+        None => Err(format!("unknown resource; use one of: {}", RESOURCES.each_ref().map(|r| r.uri).join(", "))),
+    }
+}
+
+// Error codes that JSON-RPC 2.0 defines.
+const PARSE_ERROR: i32 = -32700;
+const INVALID_REQUEST: i32 = -32600;
+const METHOD_NOT_FOUND: i32 = -32601;
+const INVALID_PARAMS: i32 = -32602;
+
+/// The JSON-RPC reply to request `id`: its result, or an error as `(code, message)`.
+fn rpc_reply(id: &Value, outcome: Result<Value, (i32, String)>) -> Value {
+    let mut reply = json!({ "jsonrpc": "2.0", "id": id });
+    match outcome {
+        Ok(result) => reply["result"] = result,
+        Err((code, message)) => reply["error"] = json!({ "code": code, "message": message }),
+    }
+    reply
+}
+
+/// Answer the prompt and resource methods. An `Err` is a message about invalid parameters.
+fn guidance(method: &str, params: &Value) -> Result<Value, String> {
+    match method {
+        "prompts/list" => Ok(json!({ "prompts": PROMPTS.each_ref().map(Prompt::listing) })),
+        "prompts/get" => get_prompt(params),
+        "resources/list" => Ok(json!({ "resources": RESOURCES.each_ref().map(Resource::listing) })),
+        _ => read_resource(params),
+    }
+}
+
 fn tools_schema() -> Value {
+    let previews = if PreviewFormat::JPEG_ENABLED { ".png/.jpg/.jpeg" } else { ".png" };
     json!([
         {
             "name": "eval",
-            "description": format!("Run Sculta-Pipe (strict=true default auto-rolls back; auto-lints; out[] exports + inline PNG).\n{SPEC_PIPE}"),
+            "description": format!("Run Sculta-Pipe (strict=true auto-rolls back; auto-lints; out[] exports; inline=false skips {previews} embed).\n{SPEC_PIPE}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "code": { "type": "string" },
-                    "strict": { "type": "boolean" },
-                    "out": { "type": "array", "items": { "type": "string" }, "description": "Export/render paths (.png returns inline)." },
+                    "inline": { "type": "boolean" },
+                    "mode": { "type": "string", "enum": ["shaded", "section", "wire", "scale"] },
+                    "out": { "type": "array", "items": { "type": "string" }, "description": format!("Export/render paths ({previews} return inline).") },
                     "part": { "type": "string" },
                     "scene": { "type": "boolean", "description": "All parts." },
                     "size": { "type": "integer" },
+                    "strict": { "type": "boolean" },
                     "view": { "type": "string", "enum": ["quad", "front", "back", "right", "left", "top", "iso"] }
                 },
                 "required": ["code"]
@@ -114,19 +312,19 @@ fn tools_schema() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "lint": { "type": "boolean" },
+                    "part": { "type": "string" },
                     "topic": {
                         "type": "string",
-                        "enum": ["deform", "curves", "uv", "normals", "remesh", "scene"],
+                        "enum": ["patterns", "deform", "curves", "uv", "normals", "remesh", "scene", "stdlib", "limits"],
                         "description": "Spec topic."
-                    },
-                    "part": { "type": "string" },
-                    "lint": { "type": "boolean" }
+                    }
                 }
             }
         },
         {
             "name": "tx",
-            "description": "CoW snapshot (eval strict=true already auto-rolls back errors).",
+            "description": "CoW snapshot (eval strict=true auto-rolls back errors).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -138,15 +336,17 @@ fn tools_schema() -> Value {
         },
         {
             "name": "export",
-            "description": "Export .glb/.step/.3mf/.stl/.obj/.svg/.blend/.png (PNGs return inline).",
+            "description": format!("Export .glb/.step/.3mf/.stl/.obj/.svg/.blend/{previews} (inline=false skips image embed)."),
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "inline": { "type": "boolean" },
+                    "part": { "type": "string" },
                     "path": { "type": "string" },
                     "paths": { "type": "array", "items": { "type": "string" } },
-                    "part": { "type": "string" },
                     "scene": { "type": "boolean", "description": "All parts." },
-                    "size": { "type": "integer", "description": "PNG px." },
+                    "mode": { "type": "string", "enum": ["shaded", "section", "wire", "scale"] },
+                    "size": { "type": "integer", "description": "Preview px." },
                     "view": { "type": "string", "description": "quad|front|back|right|left|top|iso" }
                 }
             }
@@ -246,14 +446,24 @@ fn opt_str<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
 fn export_options<'a>(args: &'a Value, paths: &[String]) -> Result<ExportOptions<'a>, String> {
     let part = opt_str(args, "part")?;
     let is_scene = opt_bool(args, "scene")?.unwrap_or(false);
+    let inline = opt_bool(args, "inline")?.unwrap_or(true);
     if !paths.is_empty() && part.is_some() && is_scene {
         return Err("ERR: Choose 'part' or 'scene=true' for export, not both".into());
     }
-    // JSON numbers like 256.0 are integers too. Only PNG output uses the u32 size.
+    // JSON numbers like 256.0 are integers too. Only preview output uses the u32 size.
     let size = opt_arg(args, "size", "an integer", |v| v.as_f64().filter(|n| n.fract() == 0.0))?
         .unwrap_or(512.0);
     let view = opt_arg(args, "view", "a string", Value::as_str)?.unwrap_or("quad").trim();
-    if paths.iter().any(|p| Path::new(p).extension().is_some_and(|e| e.eq_ignore_ascii_case("png"))) {
+    let mode_raw = opt_arg(args, "mode", "a string", Value::as_str)?.unwrap_or("shaded").trim();
+    let mode = sculta_core::RenderMode::parse(mode_raw).map_err(|e| format!("ERR: {e}"))?;
+    if !PreviewFormat::JPEG_ENABLED && paths.iter().any(|p| {
+        Path::new(p).extension().is_some_and(|e| {
+            e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg")
+        })
+    }) {
+        return Err("ERR: JPEG previews require a native build with --features jpeg".into());
+    }
+    if paths.iter().any(|p| PreviewFormat::from_path(Path::new(p)).is_some()) {
         if !(0.0..=u32::MAX as f64).contains(&size) {
             return Err(format!("ERR: 'size' must be a non-negative 32-bit integer, got {size}"));
         }
@@ -267,7 +477,7 @@ fn export_options<'a>(args: &'a Value, paths: &[String]) -> Result<ExportOptions
             return Err("ERR: 'view' must name a preview angle: quad, front, back, right, left, top, or iso".into());
         }
     }
-    Ok(ExportOptions { part, is_scene, size: size as usize, view })
+    Ok(ExportOptions { part, is_scene, size: size as usize, view, mode, inline })
 }
 
 fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -286,7 +496,8 @@ fn export_single_path(
     is_scene: bool,
     size: usize,
     view: &str,
-) -> Result<(String, Option<Vec<u8>>), String> {
+    mode: sculta_core::RenderMode,
+) -> Result<(String, Option<InlineImage>), String> {
     let path = PathBuf::from(p);
     if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| format!("ERR: {e}"))?;
@@ -297,26 +508,44 @@ fn export_single_path(
         .map(|s| s.to_lowercase())
         .unwrap_or_default();
 
+    if let Some(format) = PreviewFormat::from_path(&path) {
+        let t0 = Instant::now();
+        let opts = sculta_core::render::PreviewOptions {
+            mode,
+            unit_label: Some(scene.unit.symbol()),
+            ..Default::default()
+        };
+        let bytes = if is_scene {
+            scene
+                .render_scene_preview(size, view, opts, format)
+                .map_err(|e| format!("ERR: {e}"))?
+        } else {
+            let mesh = scene.mesh_view(part).map_err(|e| format!("ERR: {e}"))?;
+            if format == PreviewFormat::Png {
+                sculta_core::render::render_view_png_with_options(&mesh, size, view, opts)
+                    .map_err(|e| format!("ERR: {e}"))?
+            } else {
+                render_view_bytes(&mesh, size, view, format).map_err(|e| format!("ERR: {e}"))?
+            }
+        };
+        std::fs::write(&path, &bytes).map_err(|e| format!("ERR: {e}"))?;
+        scene.mark_rendered();
+        let side = preview_size(size);
+        let scope = if is_scene { "scene " } else { "" };
+        let mode_tag = if mode == sculta_core::RenderMode::Shaded {
+            String::new()
+        } else {
+            format!(" [{}]", mode.as_str())
+        };
+        let parts = if is_scene { format!(" (parts={})", scene.part_names().len()) } else { String::new() };
+        let msg = format!(
+            "OK rendered {side}x{side} {scope}{view}{mode_tag} preview '{p}'{parts} [{:.2}ms]",
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+        return Ok((msg, Some(InlineImage { format, bytes })));
+    }
     if is_scene {
-        if ext == "png" {
-            let t0 = Instant::now();
-            let bytes = scene
-                .render_preview_scene_view_bytes(size, view)
-                .and_then(|bytes| {
-                    std::fs::write(&path, &bytes)
-                        .map(|()| bytes)
-                        .map_err(|e| SceneError::OpFailed(e.to_string()))
-                })
-                .map_err(|e| format!("ERR: {e}"))?;
-            scene.mark_rendered();
-            let (w, h) = png_dimensions(&bytes).unwrap_or((size as u32, size as u32));
-            let msg = format!(
-                "OK rendered {w}x{h} scene {view} preview '{p}' (parts={}) [{:.2}ms]",
-                scene.part_names().len(),
-                t0.elapsed().as_secs_f64() * 1000.0
-            );
-            Ok((msg, Some(bytes)))
-        } else if ext == "svg" {
+        if ext == "svg" {
             let t0 = Instant::now();
             scene
                 .export_blueprint_svg_scene(&path)
@@ -339,23 +568,6 @@ fn export_single_path(
             );
             Ok((msg, None))
         }
-    } else if ext == "png" {
-        let t0 = Instant::now();
-        let bytes = scene
-            .render_preview_view_bytes(part, size, view)
-            .and_then(|bytes| {
-                std::fs::write(&path, &bytes)
-                    .map(|()| bytes)
-                    .map_err(|e| SceneError::OpFailed(e.to_string()))
-            })
-            .map_err(|e| format!("ERR: {e}"))?;
-        scene.mark_rendered();
-        let (w, h) = png_dimensions(&bytes).unwrap_or((size as u32, size as u32));
-        let msg = format!(
-            "OK rendered {w}x{h} {view} preview '{p}' [{:.2}ms]",
-            t0.elapsed().as_secs_f64() * 1000.0
-        );
-        Ok((msg, Some(bytes)))
     } else if ext == "svg" {
         let t0 = Instant::now();
         scene
@@ -382,18 +594,35 @@ fn export_single_path(
     }
 }
 
+fn format_omitted_list(omitted: &[String], total_omitted: usize) -> String {
+    if total_omitted > omitted.len() {
+        format!(
+            "{}, ... (+{} more)",
+            omitted.join(", "),
+            total_omitted - omitted.len()
+        )
+    } else {
+        omitted.join(", ")
+    }
+}
+
 fn multi_part_single_export_note(scene: &Scene, part: Option<&str>, is_scene: bool) -> Option<String> {
     if is_scene || part.is_some() {
         return None;
     }
-    let count = scene.part_names().len();
-    if count <= 1 {
-        return None;
+    let (last, omitted, total_omitted) = scene.implicit_single_export_omitted()?;
+    let parts = scene.part_names().len();
+    let insts = scene.total_instance_count();
+    let omitted_str = format_omitted_list(&omitted, total_omitted);
+    if insts == 0 {
+        Some(format!(
+            "NOTE: exported last part '{last}' only (parts={parts}); pass scene=true for all parts [omitted: {omitted_str}]"
+        ))
+    } else {
+        Some(format!(
+            "NOTE: exported last part '{last}' only (parts={parts}, instances={insts}); pass scene=true for all parts [omitted: {omitted_str}]"
+        ))
     }
-    let last = scene.last_part_name().unwrap_or("last");
-    Some(format!(
-        "NOTE: exported last part '{last}' only (parts={count}); pass scene=true for all parts"
-    ))
 }
 
 fn consumed_helper_export_note(scene: &Scene, is_scene: bool) -> Option<String> {
@@ -413,28 +642,28 @@ fn consumed_helper_export_note(scene: &Scene, is_scene: bool) -> Option<String> 
 
 struct ToolOk {
     text: String,
-    png_blocks: Vec<Vec<u8>>,
+    images: Vec<InlineImage>,
 }
 
 impl ToolOk {
     fn text(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
-            png_blocks: Vec::new(),
+            images: Vec::new(),
         }
     }
 
-    fn with_pngs(text: impl Into<String>, png_blocks: Vec<Vec<u8>>) -> Self {
+    fn with_images(text: impl Into<String>, images: Vec<InlineImage>) -> Self {
         Self {
             text: text.into(),
-            png_blocks,
+            images,
         }
     }
 }
 
 fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> ToolCallResult {
     match handle_tool_call_result(scene, name, args) {
-        Ok(ok) => ToolCallResult::ok_with_pngs(ok.text, ok.png_blocks),
+        Ok(ok) => ToolCallResult::ok_with_images(ok.text, ok.images),
         Err(msg) => ToolCallResult::err(msg),
     }
 }
@@ -446,14 +675,16 @@ fn export_paths(
     mut lines: Vec<String>,
 ) -> Result<ToolOk, String> {
     let after_eval = !lines.is_empty();
-    let ExportOptions { part, is_scene, size, view } = options;
-    let mut pngs = Vec::new();
+    let ExportOptions { part, is_scene, size, view, mode, inline } = options;
+    let mut images = Vec::new();
     for p in paths {
-        match export_single_path(scene, p, part, is_scene, size, view) {
-            Ok((msg, maybe_png)) => {
+        match export_single_path(scene, p, part, is_scene, size, view, mode) {
+            Ok((msg, maybe_image)) => {
                 lines.push(msg);
-                if let Some(bytes) = maybe_png {
-                    pngs.push(bytes);
+                if inline {
+                    if let Some(image) = maybe_image {
+                        images.push(image);
+                    }
                 }
             }
             Err(e) => {
@@ -474,15 +705,15 @@ fn export_paths(
     if let Some(note) = consumed_helper_export_note(scene, is_scene) {
         lines.push(note);
     }
-    Ok(ToolOk::with_pngs(lines.join("\n"), pngs))
+    Ok(ToolOk::with_images(lines.join("\n"), images))
 }
 
 /// The argument names of each tool, as in `tools_schema()` (a test keeps the two equal).
 const TOOL_ARGUMENTS: &[(&str, &[&str])] = &[
-    ("eval", &["code", "out", "part", "scene", "size", "strict", "view"]),
+    ("eval", &["code", "inline", "mode", "out", "part", "scene", "size", "strict", "view"]),
     ("inspect", &["lint", "part", "topic"]),
     ("tx", &["action", "tag"]),
-    ("export", &["part", "path", "paths", "scene", "size", "view"]),
+    ("export", &["inline", "mode", "part", "path", "paths", "scene", "size", "view"]),
 ];
 
 /// Refuse an argument the tool does not declare, so a typo (`stirct`) or an option the tool
@@ -541,9 +772,9 @@ fn handle_tool_call_result(scene: &mut Scene, name: &str, args: &Value) -> Resul
                 Ok(ToolOk::text(rep.full_text()))
             } else if let Some(part) = part {
                 let mut text = scene.observe_part(part).map_err(|e| format!("ERR: {e}"))?;
-                if let Ok((name, feats)) = scene.features(Some(part)) {
+                if let Ok((name, feats)) = scene.features_owned(Some(part)) {
                     text.push('\n');
-                    text.push_str(&feats.summary(name, scene.unit));
+                    text.push_str(&feats.summary(&name, scene.unit));
                 }
                 Ok(ToolOk::text(text))
             } else {
@@ -587,7 +818,7 @@ fn handle_tool_call_result(scene: &mut Scene, name: &str, args: &Value) -> Resul
                     // A fresh scene keeps the --root limit on load()/import().
                     let roots = scene.fs_import_roots().to_vec();
                     let allow = scene.allow_fs_import;
-                    *scene = Scene::new();
+                    *scene = scene.fresh_with_same_cache();
                     scene.set_fs_import_roots(roots);
                     scene.allow_fs_import = allow;
                     "OK scene reset".into()
@@ -615,12 +846,12 @@ fn handle_tool_call_result(scene: &mut Scene, name: &str, args: &Value) -> Resul
 fn tool_call_content(res: ToolCallResult) -> (Vec<Value>, bool) {
     let mut content = vec![json!({ "type": "text", "text": res.text })];
     if !res.is_error {
-        for bytes in res.png_blocks {
+        for InlineImage { format, bytes } in res.images {
             if !bytes.is_empty() {
                 content.push(json!({
                     "type": "image",
                     "data": base64_encode(&bytes),
-                    "mimeType": "image/png"
+                    "mimeType": format.mime_type()
                 }));
             }
         }
@@ -656,31 +887,59 @@ where
         .map(PathBuf::from)
 }
 
-fn append_journal_record(
-    log_path: &Path,
+struct JournalEntry<'a> {
     rec_seq: u64,
-    tool: &str,
-    args: &Value,
-    scene: &Scene,
-    res: &ToolCallResult,
+    tool: &'a str,
+    args: &'a Value,
+    scene: &'a Scene,
+    res: &'a ToolCallResult,
     elapsed_ms: f64,
-) -> io::Result<()> {
+    is_retry: bool,
+}
+
+fn append_journal_record(log_path: &Path, rec: &JournalEntry<'_>) -> io::Result<()> {
     if let Some(parent) = log_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
-    let summary = res.text.lines().next().unwrap_or("");
+    let summary = rec.res.text.lines().next().unwrap_or("");
+    let args_bytes = serde_json::to_string(rec.args).map(|s| s.len()).unwrap_or(0);
+    let code_bytes = rec
+        .args
+        .get("code")
+        .and_then(Value::as_str)
+        .map_or(0, str::len);
+    let (image_bytes, image_dims): (usize, Vec<[u32; 2]>) = if rec.res.is_error {
+        (0, Vec::new())
+    } else {
+        let mut bytes = 0usize;
+        let mut dims = Vec::with_capacity(rec.res.images.len());
+        for img in &rec.res.images {
+            bytes += img.bytes.len();
+            let (w, h) = png_dimensions(&img.bytes).unwrap_or((512, 512));
+            dims.push([w, h]);
+        }
+        (bytes, dims)
+    };
     let entry = json!({
-        "rec": format!("r{rec_seq}"),
-        "tool": tool,
-        "rev": scene.revision(),
-        "ms": (elapsed_ms * 100.0).round() / 100.0,
-        "ok": !res.is_error,
-        "stale_render": scene.is_stale_since_render(),
-        "stale_export": scene.is_stale_since_export(),
-        "images": if res.is_error { 0 } else { res.png_blocks.len() },
-        "args": args,
+        "rec": format!("r{}", rec.rec_seq),
+        "tool": rec.tool,
+        "rev": rec.scene.revision(),
+        "ms": (rec.elapsed_ms * 100.0).round() / 100.0,
+        "ok": !rec.res.is_error,
+        "stale_render": rec.scene.is_stale_since_render(),
+        "stale_export": rec.scene.is_stale_since_export(),
+        "images": if rec.res.is_error { 0 } else { rec.res.images.len() },
+        "args": rec.args,
         "summary": summary,
-        "text": res.text,
+        "text": rec.res.text,
+        "telemetry": {
+            "args_bytes": args_bytes,
+            "code_bytes": code_bytes,
+            "resp_text_bytes": rec.res.text.len(),
+            "image_bytes": image_bytes,
+            "image_dims": image_dims,
+            "is_retry": rec.is_retry,
+        },
     });
     let mut file = OpenOptions::new().create(true).append(true).open(log_path)?;
     writeln!(file, "{entry}")
@@ -761,7 +1020,57 @@ fn start_inside_roots(roots: &[PathBuf], log_path: &mut Option<PathBuf>) -> Resu
     std::env::set_current_dir(first).map_err(|e| format!("cannot enter --root '{}': {e}", first.display()))
 }
 
+/// Memory that finished operations may occupy, so that an edited script only redoes what changed.
+const OP_CACHE_BYTES: usize = 32 << 20;
+
+fn apply_mcp_limit_args() -> Result<(), String> {
+    sculta_core::import::apply_env_import_limits();
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        if let Some(raw) = arg.strip_prefix("--max-faces=") {
+            let n = raw
+                .parse::<usize>()
+                .ok()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| format!("--max-faces must be a positive integer (got '{raw}')"))?;
+            sculta_core::import::set_import_limits(None, Some(n));
+        } else if arg == "--max-faces" {
+            let raw = it
+                .next()
+                .ok_or_else(|| "--max-faces requires a positive integer".to_string())?;
+            let n = raw
+                .parse::<usize>()
+                .ok()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| format!("--max-faces must be a positive integer (got '{raw}')"))?;
+            sculta_core::import::set_import_limits(None, Some(n));
+        } else if let Some(raw) = arg.strip_prefix("--max-import-bytes=") {
+            let n = raw
+                .parse::<usize>()
+                .ok()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| format!("--max-import-bytes must be a positive integer (got '{raw}')"))?;
+            sculta_core::import::set_import_limits(Some(n), None);
+        } else if arg == "--max-import-bytes" {
+            let raw = it
+                .next()
+                .ok_or_else(|| "--max-import-bytes requires a positive integer".to_string())?;
+            let n = raw
+                .parse::<usize>()
+                .ok()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| format!("--max-import-bytes must be a positive integer (got '{raw}')"))?;
+            sculta_core::import::set_import_limits(Some(n), None);
+        }
+    }
+    Ok(())
+}
+
 fn main() {
+    if let Err(e) = apply_mcp_limit_args() {
+        eprintln!("ERR: {e}");
+        std::process::exit(2);
+    }
     let mut log_path = parse_log_path_from(std::env::args().skip(1), std::env::var("SCULTA_MCP_LOG").ok());
     // A blank, bare or missing --root stops the server: dropping it would start with no limit.
     let roots = match parse_roots_from(std::env::args().skip(1), std::env::var("SCULTA_MCP_ROOT").ok()) {
@@ -779,9 +1088,14 @@ fn main() {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut scene = Scene::new();
+    // SCULTA_OP_CACHE=0 turns reuse off.
+    if std::env::var_os("SCULTA_OP_CACHE").is_none_or(|v| v != "0") {
+        scene.enable_op_cache(OP_CACHE_BYTES);
+    }
     scene.set_fs_import_roots(roots);
     let mut rec_seq: u64 = 0;
     let mut journal_warning_shown = false;
+    let mut prev_call_failed = false;
 
     loop {
         // Lock stdin per frame: no stdin/stdout lock is held across handle_tool_call.
@@ -795,14 +1109,8 @@ fn main() {
         let line = match frame {
             Frame::Eof => break,
             Frame::TooLong => {
-                let err = json!({
-                    "jsonrpc": "2.0",
-                    "id": null,
-                    "error": {
-                        "code": -32600,
-                        "message": format!("request exceeds {MAX_FRAME_BYTES}-byte frame limit")
-                    }
-                });
+                let problem = format!("request exceeds {MAX_FRAME_BYTES}-byte frame limit");
+                let err = rpc_reply(&Value::Null, Err((INVALID_REQUEST, problem)));
                 if !write_line(&stdout, &err) {
                     break;
                 }
@@ -817,11 +1125,7 @@ fn main() {
         let req: Value = match serde_json::from_str(trimmed) {
             Ok(v) => v,
             Err(e) => {
-                let err = json!({
-                    "jsonrpc": "2.0",
-                    "id": null,
-                    "error": { "code": -32700, "message": format!("parse error: {e}") }
-                });
+                let err = rpc_reply(&Value::Null, Err((PARSE_ERROR, format!("parse error: {e}"))));
                 if !write_line(&stdout, &err) {
                     break;
                 }
@@ -835,22 +1139,18 @@ fn main() {
         };
         let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
 
-        let resp = match method {
-            "initialize" => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "sculta-mcp", "version": env!("CARGO_PKG_VERSION") }
-                }
-            }),
-            "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
-            "tools/list" => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": { "tools": tools_schema() }
-            }),
+        let outcome = match method {
+            "initialize" => Ok(json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": { "tools": {}, "prompts": {}, "resources": {} },
+                "serverInfo": { "name": "sculta-mcp", "version": env!("CARGO_PKG_VERSION") }
+            })),
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({ "tools": tools_schema() })),
+            "prompts/list" | "prompts/get" | "resources/list" | "resources/read" => {
+                guidance(method, req.get("params").unwrap_or(&Value::Null))
+                    .map_err(|problem| (INVALID_PARAMS, problem))
+            }
             "tools/call" => {
                 let params = req.get("params").cloned().unwrap_or(json!({}));
                 let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -872,15 +1172,20 @@ fn main() {
                         ToolCallResult::err(format!("ERR: internal panic in tool '{name}': {msg}"))
                     }
                 };
+                let is_retry = prev_call_failed && !call_res.is_error;
+                prev_call_failed = call_res.is_error;
                 if let Some(ref lp) = log_path {
                     if let Err(err) = append_journal_record(
                         lp,
-                        rec_seq,
-                        name,
-                        &args,
-                        &scene,
-                        &call_res,
-                        t0.elapsed().as_secs_f64() * 1000.0,
+                        &JournalEntry {
+                            rec_seq,
+                            tool: name,
+                            args: &args,
+                            scene: &scene,
+                            res: &call_res,
+                            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                            is_retry,
+                        },
                     ) {
                         if !journal_warning_shown {
                             journal_warning_shown = true;
@@ -893,23 +1198,12 @@ fn main() {
                     }
                 }
                 let (content, is_err) = tool_call_content(call_res);
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "content": content,
-                        "isError": is_err
-                    }
-                })
+                Ok(json!({ "content": content, "isError": is_err }))
             }
-            _ => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": { "code": -32601, "message": format!("method not found: {method}") }
-            }),
+            _ => Err((METHOD_NOT_FOUND, format!("method not found: {method}"))),
         };
 
-        if !write_line(&stdout, &resp) {
+        if !write_line(&stdout, &rpc_reply(&id, outcome)) {
             break;
         }
     }
@@ -919,8 +1213,100 @@ fn main() {
 mod tests {
     use super::*;
 
+    fn guidance(method: &str, params: Value) -> Value {
+        let outcome = super::guidance(method, &params).map_err(|problem| (INVALID_PARAMS, problem));
+        let reply = rpc_reply(&json!(7), outcome);
+        assert_eq!((&reply["jsonrpc"], &reply["id"]), (&json!("2.0"), &json!(7)), "{method}");
+        reply
+    }
+
+    fn strings<'a>(entries: &'a Value, key: &str) -> Vec<&'a str> {
+        let entries = entries.as_array().expect("a list");
+        entries.iter().map(|e| e[key].as_str().expect("a string")).collect()
+    }
+
+    fn assert_rejected(method: &str, params: Value, expected: &str) {
+        let reply = guidance(method, params.clone());
+        assert_eq!(reply["error"]["code"], -32602, "{method} {params}");
+        assert_eq!(reply["error"]["message"], expected, "{method} {params}");
+        assert!(reply.get("result").is_none(), "{method} {params}");
+    }
+
     #[test]
-    fn issue_490_mcp_reports_perturbed_boolean() {
+    fn prompts_are_listed_and_filled_in() {
+        assert_eq!(strings(&tools_schema(), "name"), ["eval", "inspect", "tx", "export"]);
+
+        let listed = guidance("prompts/list", Value::Null);
+        let prompts = &listed["result"]["prompts"];
+        let names = strings(prompts, "name");
+        assert_eq!(names, ["print-ready-part", "visual-review", "assembly-check"]);
+        for (prompt, argument) in prompts.as_array().unwrap().iter().zip(["part", "part", "parts"]) {
+            assert!(!prompt["description"].as_str().unwrap().is_empty());
+            assert_eq!(strings(&prompt["arguments"], "name"), [argument]);
+            assert_eq!(prompt["arguments"][0]["required"], false);
+
+            let name = &prompt["name"];
+            let text = |arguments: Value| {
+                let reply = guidance("prompts/get", json!({ "name": name, "arguments": arguments }));
+                let result = &reply["result"];
+                assert_eq!(result["description"], prompt["description"]);
+                assert_eq!(result["messages"].as_array().map(Vec::len), Some(1));
+                assert_eq!(result["messages"][0]["role"], "user");
+                assert_eq!(result["messages"][0]["content"]["type"], "text");
+                result["messages"][0]["content"]["text"].as_str().unwrap().to_string()
+            };
+            let named = text(json!({ argument: "  bracket\n" }));
+            assert!(named.contains(" bracket "), "{named}");
+            // The caller's text is inserted as it is, even when it looks like a placeholder.
+            assert!(text(json!({ argument: "{target}" })).contains(" {target} "));
+
+            let general = text(Value::Null);
+            assert!(general.contains("the whole scene") || general.contains("every part in the scene"));
+            for vague in [json!({}), json!([]), json!({ argument: " \t" }), json!({ argument: 5 }), json!({ "other": "x" })] {
+                assert_eq!(text(vague.clone()), general, "{name} {vague}");
+            }
+        }
+
+        let valid = format!("unknown prompt; use one of: {}", names.join(", "));
+        for params in [Value::Null, json!([]), json!("visual-review"), json!({}), json!({ "name": 3 }),
+            json!({ "name": "Visual-Review" }), json!({ "name": "no-such-prompt" })] {
+            assert_rejected("prompts/get", params, &valid);
+        }
+    }
+
+    #[test]
+    fn resources_are_listed_and_readable() {
+        let listed = guidance("resources/list", Value::Null);
+        let resources = &listed["result"]["resources"];
+        let uris = strings(resources, "uri");
+        let topics = ["patterns", "deform", "curves", "uv", "normals", "remesh", "scene"];
+        let expected: Vec<String> = std::iter::once(SPEC_URI.to_string())
+            .chain(topics.iter().map(|t| format!("{SPEC_URI}/{t}")))
+            .collect();
+        assert_eq!(uris, expected);
+        assert!(strings(resources, "mimeType").iter().all(|m| *m == "text/plain"));
+        for key in ["name", "description"] {
+            assert!(strings(resources, key).iter().all(|s| !s.is_empty()), "{key}");
+        }
+
+        for (i, uri) in uris.iter().enumerate() {
+            let reply = guidance("resources/read", json!({ "uri": uri }));
+            let contents = &reply["result"]["contents"];
+            let text = if i == 0 { SPEC_PIPE } else { spec_topic(topics[i - 1]).unwrap() };
+            assert!(!text.is_empty(), "{uri}");
+            assert_eq!(contents, &json!([{ "uri": uri, "mimeType": "text/plain", "text": text }]));
+        }
+
+        let valid = format!("unknown resource; use one of: {}", uris.join(", "));
+        for params in [Value::Null, json!([SPEC_URI]), json!({}), json!({ "uri": 1 }), json!({ "uri": "" }),
+            json!({ "uri": "sculta://spec/" }), json!({ "uri": "sculta://spec/limits" }),
+            json!({ "uri": "sculta://spec/stdlib" }), json!({ "uri": "sculta://spec/nowhere" })] {
+            assert_rejected("resources/read", params, &valid);
+        }
+    }
+
+    #[test]
+    fn shifted_booleans_are_refused_or_reported() {
         let code = "p=box(2,2,2)|add(box(1,1,1)|rot(0,0,0.0000001),at=(1.499999,1,1.5))";
         let marker = "SCULTA_BOOLEAN_APPROXIMATE";
         let mut scene = Scene::new();
@@ -929,7 +1315,7 @@ mod tests {
         assert!(scene.part_names().is_empty());
         let permissive = handle_tool_call(&mut scene, "eval", &json!({"code":code,"strict":false}));
         assert!(!permissive.is_error && permissive.text.contains(marker), "{}", permissive.text);
-        let next = handle_tool_call(&mut scene, "eval", &json!({"code":"q=box(1,1,1)","strict":true}));
+        let next = handle_tool_call(&mut scene, "eval", &json!({"code":"q=box(1,1,1,at=(9,0,0))"}));
         assert!(next.is_error && next.text.contains(marker), "{}", next.text);
         assert!(scene.get_part("q").is_err());
         scene.undo().expect("undo permissive edit");
@@ -1043,6 +1429,53 @@ mod tests {
     }
 
     #[test]
+    fn jpeg_previews_validate_before_eval_and_preserve_batch_order() {
+        let dir = std::env::temp_dir().join(format!("sculta-mcp-jpeg-{}", std::process::id()));
+        let jpg = dir.join("part.JpG");
+        let png = dir.join("part.png");
+        let jpeg = dir.join("scene.jpeg");
+        let mut scene = Scene::new();
+        let code = "a = box(1, 1, 1)\nb = box(2, 1, 1, at=(3, 0, 0))";
+        let bad = handle_tool_call(&mut scene, "eval", &json!({
+            "code": code, "out": [jpg], "view": "invalid"
+        }));
+        assert!(bad.is_error);
+        assert!(scene.part_names().is_empty());
+        assert_eq!(tools_schema().to_string().contains(".jpg"), PreviewFormat::JPEG_ENABLED);
+        if !PreviewFormat::JPEG_ENABLED {
+            assert!(bad.text.contains("--features jpeg"));
+            return;
+        }
+        assert!(bad.text.contains("view"));
+        let r = handle_tool_call(&mut scene, "eval", &json!({
+            "code": code, "out": [jpg, png], "part": "a", "size": 32, "view": "iso"
+        }));
+        assert!(!r.is_error, "{}", r.text);
+        assert!(r.text.contains("128x128 iso preview"));
+        let (blocks, _) = tool_call_content(r);
+        assert_eq!(blocks.len(), 3);
+        let bytes = std::fs::read(&jpg).unwrap();
+        assert!(bytes.starts_with(&[0xff, 0xd8]) && bytes.ends_with(&[0xff, 0xd9]));
+        assert!(bytes.windows(9).any(|w| w == [0xff, 0xc0, 0, 17, 8, 0, 128, 0, 128]));
+        assert_eq!(blocks[1]["mimeType"], "image/jpeg");
+        assert_eq!(blocks[1]["data"], base64_encode(&bytes));
+        assert_eq!(blocks[2]["mimeType"], "image/png");
+        assert_eq!(blocks[2]["data"], base64_encode(&std::fs::read(png).unwrap()));
+
+        let r = handle_tool_call(&mut scene, "export", &json!({
+            "path": jpeg, "scene": true, "size": 193
+        }));
+        assert!(!r.is_error, "{}", r.text);
+        assert!(r.text.contains("193x193 scene quad preview"));
+        let (blocks, _) = tool_call_content(r);
+        let bytes = std::fs::read(jpeg).unwrap();
+        assert!(bytes.windows(9).any(|w| w == [0xff, 0xc0, 0, 17, 8, 0, 193, 0, 193]));
+        assert_eq!(blocks[1]["mimeType"], "image/jpeg");
+        assert_eq!(blocks[1]["data"], base64_encode(&bytes));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn schema_and_tool_parity() {
         let schema = tools_schema();
         let tools = schema.as_array().unwrap();
@@ -1050,15 +1483,24 @@ mod tests {
         let topic_prop = &inspect["inputSchema"]["properties"]["topic"];
         assert_eq!(
             topic_prop["enum"],
-            json!(["deform", "curves", "uv", "normals", "remesh", "scene"])
+            json!(["patterns", "deform", "curves", "uv", "normals", "remesh", "scene", "stdlib", "limits"])
         );
         assert!(topic_prop["description"].as_str().is_some());
 
         let export = tools.iter().find(|t| t["name"] == "export").unwrap();
         assert!(export["inputSchema"]["properties"]["scene"]["description"].as_str().is_some());
         assert!(export["inputSchema"]["properties"]["size"]["description"].as_str().is_some());
+        assert_eq!(
+            export["inputSchema"]["properties"]["mode"]["enum"],
+            json!(["shaded", "section", "wire", "scale"])
+        );
 
         let mut scene = Scene::new();
+        let stdlib = handle_tool_call(&mut scene, "inspect", &json!({ "topic": "stdlib" }));
+        assert!(!stdlib.is_error, "{}", stdlib.text);
+        assert!(stdlib.text.contains("def cbore_hole("), "{}", stdlib.text);
+        assert!(stdlib.text.contains("def heatset_boss("), "{}", stdlib.text);
+        assert!(stdlib.text.contains("def d_shaft("), "{}", stdlib.text);
         let r = handle_tool_call(&mut scene, "eval", &json!({ "code": "a = box(2,2,2)" }));
         assert!(!r.is_error);
 
@@ -1177,7 +1619,7 @@ mod tests {
         assert!(r.is_error, "{}", r.text);
         assert_eq!(
             r.text,
-            "ERR: export: unknown argument 'camera' (valid: part, path, paths, scene, size, view)"
+            "ERR: export: unknown argument 'camera' (valid: inline, mode, part, path, paths, scene, size, view)"
         );
         assert!(!cam.exists());
 
@@ -1185,7 +1627,7 @@ mod tests {
         let r = handle_tool_call(&mut scene, "eval", &json!({ "code": "c = box(1, 1, 1)", "stirct": false }));
         assert_eq!(
             r.text,
-            "ERR: eval: unknown argument 'stirct' (valid: code, out, part, scene, size, strict, view)"
+            "ERR: eval: unknown argument 'stirct' (valid: code, inline, mode, out, part, scene, size, strict, view)"
         );
         assert_eq!(scene.part_names().len(), 1);
         let r = handle_tool_call(&mut scene, "inspect", &json!({ "lnit": true }));
@@ -1206,18 +1648,22 @@ mod tests {
             assert_eq!(declared, *names, "{tool}");
         }
 
-        // Every declared argument is still accepted.
+        // Every declared argument is still accepted (including inline=false skipping PNG attachment).
         let png = tmp.join("all.png");
         for (tool, args) in [
-            ("eval", json!({ "code": "d = box(1, 1, 1, at=(3, 0, 0))", "strict": true, "out": [png], "part": "d", "scene": false, "size": 64, "view": "iso" })),
-            ("export", json!({ "path": png, "paths": [png], "part": "d", "scene": false, "size": 64, "view": "top" })),
+            ("eval", json!({ "code": "d = box(1, 1, 1, at=(3, 0, 0))", "strict": true, "out": [png], "part": "d", "scene": false, "size": 64, "view": "iso", "inline": false })),
+            ("export", json!({ "path": png, "paths": [png], "part": "d", "scene": false, "size": 64, "view": "top", "inline": false })),
             ("inspect", json!({ "part": "d", "lint": false })),
             ("inspect", json!({ "topic": "uv" })),
             ("tx", json!({ "action": "checkpoint", "tag": "t" })),
         ] {
             let r = handle_tool_call(&mut scene, tool, &args);
             assert!(!r.is_error, "{tool} {args}: {}", r.text);
+            if matches!(tool, "eval" | "export") {
+                assert!(r.images.is_empty(), "{tool} with inline=false must omit base64 PNG block");
+            }
         }
+        assert!(png.exists(), "inline=false must still write the PNG file to disk");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -1343,12 +1789,15 @@ mod tests {
         );
         append_journal_record(
             &log_file,
-            7,
-            "eval",
-            &json!({ "code": "base = box(2,2,1)" }),
-            &scene,
-            &r2,
-            3.25,
+            &JournalEntry {
+                rec_seq: 7,
+                tool: "eval",
+                args: &json!({ "code": "base = box(2,2,1)" }),
+                scene: &scene,
+                res: &r2,
+                elapsed_ms: 3.25,
+                is_retry: false,
+            },
         )
         .unwrap();
         let logged: Value =
@@ -1446,7 +1895,7 @@ p4 = cyl(0.5, 1, at=(12, 0, 0))";
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let log_file = tmp_dir.join("fuzz_session.jsonl");
         let views = ["quad", "front", "back", "right", "left", "top", "iso"];
-        let topics = ["deform", "curves", "uv", "remesh", "scene"];
+        let topics = ["patterns", "deform", "curves", "uv", "remesh", "scene"];
 
         let mut rng: u64 = 0x5A6E_4721_CAFE_BEEF;
         let mut next_u64 = || -> u64 {
@@ -1458,7 +1907,6 @@ p4 = cyl(0.5, 1, at=(12, 0, 0))";
 
         let mut scene = Scene::new();
         let mut checkpoints: Vec<String> = Vec::new();
-        let mut rec_seq: u64 = 0;
 
         for step in 0..250u64 {
             let op = next_u64() % 11;
@@ -1588,9 +2036,21 @@ p4 = cyl(0.5, 1, at=(12, 0, 0))";
                 }
             };
 
-            rec_seq += 1;
+            let rec_seq = step + 1;
             let res = handle_tool_call(&mut scene, tool, &args);
-            append_journal_record(&log_file, rec_seq, tool, &args, &scene, &res, 0.5).unwrap();
+            append_journal_record(
+                &log_file,
+                &JournalEntry {
+                    rec_seq,
+                    tool,
+                    args: &args,
+                    scene: &scene,
+                    res: &res,
+                    elapsed_ms: 0.5,
+                    is_retry: false,
+                },
+            )
+            .unwrap();
 
             match kind {
                 "mut_eval" => {
@@ -1602,7 +2062,7 @@ p4 = cyl(0.5, 1, at=(12, 0, 0))";
                     assert_eq!(scene.revision(), rev_before + 1);
                     assert!(!scene.is_stale_since_render());
                     assert!(!scene.is_stale_since_export());
-                    assert_eq!(res.png_blocks.len(), 1);
+                    assert_eq!(res.images.len(), 1);
                 }
                 "fail_eval" => {
                     assert!(res.is_error, "step {step} fail_eval unexpectedly succeeded");
@@ -2008,5 +2468,87 @@ p4 = cyl(0.5, 1, at=(12, 0, 0))";
         let mut r = reader(b"0123456789", 4);
         assert!(matches!(read(&mut r, 8), Frame::TooLong));
         assert!(matches!(read(&mut r, 8), Frame::Eof));
+    }
+
+    #[test]
+    fn issue_809_inspect_and_export_address_lint_instance_names() {
+        let dir = std::env::temp_dir().join(format!("sculta-mcp-809-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out_glb = dir.join("plank_1.glb");
+
+        let mut scene = Scene::new();
+        let ev = handle_tool_call(
+            &mut scene,
+            "eval",
+            // Two copies of a hidden helper, side by side along X and sharing the face at x = 1.5.
+            &json!({ "code": "_plank = box(2.5, 1, 0.5)\ninst(_plank, at=[(0.25, 0, 1), (2.75, 0, 1)])" }),
+        );
+        assert!(!ev.is_error, "{}", ev.text);
+
+        let lint = handle_tool_call(&mut scene, "inspect", &json!({ "lint": true }));
+        assert!(!lint.is_error, "{}", lint.text);
+        assert!(lint.text.contains("plank_0<->plank_1=CONTACT"), "{}", lint.text);
+
+        let insp = handle_tool_call(&mut scene, "inspect", &json!({ "part": "plank_0" }));
+        assert!(!insp.is_error, "{}", insp.text);
+        assert!(insp.text.contains("bbox=[-1.00,-0.50,0.75]..[1.50,0.50,1.25]"), "{}", insp.text);
+        assert!(insp.text.contains("features(plank_0):"), "{}", insp.text);
+
+        let exp = handle_tool_call(
+            &mut scene,
+            "export",
+            &json!({ "part": "plank_1", "path": out_glb.to_str().unwrap() }),
+        );
+        assert!(!exp.is_error, "{}", exp.text);
+        let bytes = std::fs::read(&out_glb).unwrap();
+        let loaded = sculta_core::import::read_glb_bytes(&bytes).unwrap();
+        let bb = loaded.aabb();
+        assert!((bb.min.x - 1.5).abs() < 1e-4 && (bb.max.x - 4.0).abs() < 1e-4, "{bb:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_808_single_export_note_lists_omitted_parts_and_instances() {
+        let dir = std::env::temp_dir().join(format!("sculta-mcp-808-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p1 = dir.join("one.glb");
+        let p2 = dir.join("two.glb");
+        let p3 = dir.join("three.glb");
+
+        // Mixed scene: 1 named part + 2 instances -> implicit export omits s_0, s_1.
+        let mut scene = Scene::new();
+        let ev = handle_tool_call(
+            &mut scene,
+            "eval",
+            &json!({ "code": "a = box(1, 1, 1)\n_s = box(0.5, 0.5, 0.5)\ninst(_s, at=[(2, 0, 0), (4, 0, 0)])" }),
+        );
+        assert!(!ev.is_error, "{}", ev.text);
+        let implicit = handle_tool_call(&mut scene, "export", &json!({ "path": p1.to_str().unwrap() }));
+        assert!(!implicit.is_error, "{}", implicit.text);
+        assert!(
+            implicit.text.contains("NOTE: exported last part 'a' only")
+                && implicit.text.contains("omitted: s_0, s_1")
+                && implicit.text.contains("pass scene=true"),
+            "{}",
+            implicit.text
+        );
+
+        // Explicit part or scene=true stays quiet.
+        let explicit = handle_tool_call(
+            &mut scene,
+            "export",
+            &json!({ "part": "a", "path": p2.to_str().unwrap() }),
+        );
+        assert!(!explicit.is_error && !explicit.text.contains("NOTE:"), "{}", explicit.text);
+
+        let whole = handle_tool_call(
+            &mut scene,
+            "export",
+            &json!({ "scene": true, "path": p3.to_str().unwrap() }),
+        );
+        assert!(!whole.is_error && !whole.text.contains("NOTE:"), "{}", whole.text);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

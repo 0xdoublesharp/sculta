@@ -1,6 +1,6 @@
 # Set up Sculta for the person you work with
 
-You are a coding agent with a shell, and the person is in this chat. Sculta is a pure-Rust (~1.7 MB native / ~0.8 MB WASM) headless 3D polyhedral modeling engine with strict watertightness verification, a minimal 4-tool MCP server (`< 800` tokens), and a zero-GPU studio preview renderer. Follow these steps in order, and run each **Check** before moving on.
+You are a coding agent with a shell, and the person is in this chat. Sculta is a pure-Rust (~6–9 MB native / ~3 MB WASM) headless 3D polyhedral modeling engine with strict watertightness verification, a minimal 4-tool MCP server (`< 800` tokens), and a zero-GPU studio preview renderer. Follow these steps in order, and run each **Check** before moving on.
 
 **Check you have all of it.** This file has six numbered steps, and its last line is `End of setup file.` If you see fewer steps or no such line, you were given a summary or a truncated copy. Do not start. Fetch the exact file with `curl -fsSL https://raw.githubusercontent.com/wrong-nebula/sculta/main/docs/agent-setup.md` and read all of it.
 
@@ -19,7 +19,7 @@ You are a coding agent with a shell, and the person is in this chat. Sculta is a
 
 Ask these four questions together (some chat UIs cap multi-question prompts at four):
 
-1. **Install mode:** Zero-install npm WASM (`npx -y sculta-3d`, ~0.8 MB, works immediately with Node 18+) or native Rust release build (~1.7 MB binary, ~4 ms studio renders, supports local filesystem `load()` and `sculta inspect`)?
+1. **Install mode:** Zero-install npm WASM (`npx -y sculta-3d`, ~3 MB, works immediately with Node 18+) or native Rust release build (~6–9 MB binary, ~4 ms studio renders, supports local filesystem `load()` and `sculta inspect`)?
 2. **Integration:** MCP server (`sculta-mcp` / `sculta-mcp`), shell CLI (`sculta` / `sculta`), or both?
 3. **Client configuration** (if using MCP or Agent Skills): Which client should be configured — Claude Code, Cursor, Codex, Antigravity, or print the config snippet only without editing files?
 4. **Default model unit:** `mm` (recommended for 3D printing and mechanical CAD) or `m` (default for glTF / web / game engines)?
@@ -83,9 +83,9 @@ Prints `sculta <version>` and the `Sculta-Pipe` header.
 
 Sculta's MCP server exposes **4 tools** (`eval`, `inspect`, `tx`, `export`) in under 800 tokens.
 
-Choose the command matching Step 3:
-- **Path A (npm WASM):** command `"npx"`, args `["-y", "-p", "sculta-3d", "sculta-mcp"]`
-- **Path B (native binary):** command `"/absolute/path/to/sculta-mcp"`, args `[]`
+Choose the command matching Step 3 (pass `--root /path/to/project` to confine reads/writes to the project folder):
+- **Path A (npm WASM):** command `"npx"`, args `["-y", "-p", "sculta-3d", "sculta-mcp", "--root", "/path/to/project"]`
+- **Path B (native binary):** command `"/absolute/path/to/sculta-mcp"`, args `["--root", "/path/to/project"]`
 
 Before editing any config file, show the exact snippet to the person and wait for approval:
 
@@ -95,20 +95,20 @@ Before editing any config file, show the exact snippet to the person and wait fo
     "mcpServers": {
       "sculta": {
         "command": "npx",
-        "args": ["-y", "-p", "sculta-3d", "sculta-mcp"]
+        "args": ["-y", "-p", "sculta-3d", "sculta-mcp", "--root", "/path/to/project"]
       }
     }
   }
   ```
 - **Claude Code CLI** (ask before running):
   ```sh
-  claude mcp add sculta -- npx -y -p sculta-3d sculta-mcp
+  claude mcp add sculta -- npx -y -p sculta-3d sculta-mcp --root /path/to/project
   ```
 - **Codex (`~/.codex/config.toml`)** (ask before editing):
   ```toml
   [mcp_servers.sculta]
   command = "npx"
-  args = ["-y", "-p", "sculta-3d", "sculta-mcp"]
+  args = ["-y", "-p", "sculta-3d", "sculta-mcp", "--root", "/path/to/project"]
   ```
 
 **Check:** Probe the MCP stdio server directly without touching the person's IDE (replace `npx -y -p sculta-3d sculta-mcp` with the native `sculta-mcp` path for Path B):
@@ -126,7 +126,7 @@ Confirm the second JSON line lists all 4 tools: `eval`, `inspect`, `tx`, and `ex
 
 ## 5. Install the Agent Skill (`SKILL.md`, optional)
 
-Sculta ships a compact Agent Skill ([`SKILL.md`](https://raw.githubusercontent.com/wrong-nebula/sculta/main/SKILL.md)) with verified recipes and token-efficient modeling rules. Ask the person whether they want it installed:
+Sculta ships a compact Agent Skill ([`skills/sculta/SKILL.md`](https://raw.githubusercontent.com/wrong-nebula/sculta/main/skills/sculta/SKILL.md)) with verified recipes and token-efficient modeling rules. Ask the person whether they want it installed:
 
 - **Project-local:** `.agents/skills/sculta/SKILL.md`
 - **User-global:** `~/.agents/skills/sculta/SKILL.md` (requires explicit approval since it is outside the workspace)
@@ -135,10 +135,10 @@ Install with:
 
 ```sh
 mkdir -p .agents/skills/sculta
-curl -fsSL https://raw.githubusercontent.com/wrong-nebula/sculta/main/SKILL.md -o .agents/skills/sculta/SKILL.md
+curl -fsSL https://raw.githubusercontent.com/wrong-nebula/sculta/main/skills/sculta/SKILL.md -o .agents/skills/sculta/SKILL.md
 ```
 
-(On Path B, you may copy `~/src/sculta/SKILL.md` instead of curling.)
+(On Path B, you may copy `~/src/sculta/skills/sculta/SKILL.md` instead of curling.)
 
 **Check:** `head -n 5 .agents/skills/sculta/SKILL.md` shows `name: sculta`.
 

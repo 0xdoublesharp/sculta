@@ -4,9 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-
-[features]
-fast-uv = ["dep:bin-packing"]
+repository.workspace = true
 
 [dependencies]
 bin-packing = { version = "0.9.1", default-features = false, features = ["two-d"], optional = true }
@@ -17,3 +15,10 @@ smallvec = { version = "1.16", features = ["serde"] }
 
 [lints]
 workspace = true
+
+[features]
+fast-uv = ["dep:bin-packing"]
+jpeg = ["dep:cc"]
+
+[build-dependencies]
+cc = { version = "1", optional = true }
