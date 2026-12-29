@@ -40,6 +40,7 @@ pub mod mesh;
 pub mod op_cache;
 pub mod ops;
 pub mod primitives;
+pub mod print_facets;
 pub mod quad_ring;
 pub mod remesh;
 pub mod render;
