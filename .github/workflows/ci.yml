@@ -34,6 +34,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: ./.github/actions/cargo-cache
+        id: tests
         with:
           # Omit the large, individually linked integration test executables.
           paths: |
@@ -48,6 +49,21 @@ jobs:
           cargo test --locked --no-fail-fast --profile ci
           -p sculta-core -p sculta-lang -p sculta-cli -p sculta-mcp -p sculta-server -p sculta-print -p sculta-cad -p sculta-sheet -p sculta-fem -p sculta-character
           -- --skip test_10000_fuzzed_modeling_operations_zero_crashes_zero_nans
+      - name: Exclude integration executables from the Cargo cache
+        if: steps.tests.outputs.hit != 'true'
+        shell: bash
+        run: |
+          # Newer Cargo puts executables alongside each package's build products.
+          # Keep unit tests, libraries and build scripts intact.
+          shopt -s nullglob
+          binaries=()
+          for src in crates/*/tests/*.rs; do
+            crate=${src%/tests/*}
+            name=${src##*/}
+            binaries+=(target/ci/build/"${crate##*/}"/*/out/"${name%.rs}"-????????????????)
+          done
+          echo "Omitting ${#binaries[@]} integration executables"
+          rm -f -- "${binaries[@]}"
 
   wasm-npm-smoke:
     name: WASM & npm smoke
