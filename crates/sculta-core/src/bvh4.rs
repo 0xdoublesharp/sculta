@@ -656,8 +656,7 @@ impl Bvh4 {
             stack.push(0);
             while let Some(ni) = stack.pop() {
                 let node = &self.nodes[ni as usize];
-                for lane in 0..4 {
-                    let packed = node.child_count[lane];
+                for &packed in &node.child_count {
                     if packed == EMPTY_CHILD {
                         continue;
                     }
@@ -869,8 +868,7 @@ impl Bvh4 {
             }
             let node = &self.nodes[ni as usize];
             if !use_simd {
-                for lane in 0..4 {
-                    let packed = node.child_count[lane];
+                for &packed in &node.child_count {
                     if packed == EMPTY_CHILD {
                         continue;
                     }
